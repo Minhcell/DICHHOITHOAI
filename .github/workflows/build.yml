@@ -2,6 +2,7 @@ name: Build PC + APK
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -27,7 +28,7 @@ jobs:
 
       - name: Version
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME#v}"; else V="1.0.${GITHUB_RUN_NUMBER}"; fi
+          V=$(cat VERSION | tr -d '[:space:]')
           echo "APP_VER=$V" >> $GITHUB_ENV
 
       - name: Cache models
@@ -138,7 +139,7 @@ jobs:
 
       - name: Version
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME#v}"; else V="1.0.${GITHUB_RUN_NUMBER}"; fi
+          V=$(cat VERSION | tr -d '[:space:]')
           echo "APP_VER=$V" >> $GITHUB_ENV
 
       - name: Download sherpa-onnx libs + models
@@ -188,9 +189,11 @@ jobs:
   release:
     name: Release
     needs: [pc, android]
-    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        run: echo "APP_VER=$(cat VERSION | tr -d '[:space:]')" >> $GITHUB_ENV
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -198,6 +201,9 @@ jobs:
       - run: ls -la dist
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ env.APP_VER }}
+          name: Dịch Hội Thoại AI v${{ env.APP_VER }}
+          target_commitish: ${{ github.sha }}
           files: dist/*
           body: |
             **Dịch Hội Thoại AI** – dịch hội thoại 2 người sang tiếng Việt, offline + online.
