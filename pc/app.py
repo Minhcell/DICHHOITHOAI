@@ -30,7 +30,8 @@ COPYRIGHT = "copyright@ by Minh Hotboy"
 DEFAULT_CFG = {
     "mode": "auto",            # auto | online | offline
     "lang_a": "",              # "" = tự động
-    "speaker_mode": "lang",    # lang | alternate | manual
+    "speaker_mode": "voice",   # voice | lang | alternate | manual
+    "spk_threshold": 0.5,      # độ giống giọng để coi là cùng 1 người
     "silence": 0.8,
     "device": None,
     "gemini_key": "",
@@ -92,6 +93,8 @@ class Processor(threading.Thread):
         self.rec = None
         self.trans = None
         self.zh = None
+        self.spk = None
+        self.diar = engine.Diarizer(0.5)
         self.hints = {}
         self.known_a = None
         self.last_speaker = "B"
@@ -110,6 +113,13 @@ class Processor(threading.Thread):
                 msgs.append("Lỗi nạp mô hình giọng nói: %s" % e)
         else:
             msgs.append("Thiếu thư mục models/whisper (nhận dạng giọng nói).")
+        sp_dir = os.path.join(md, "speaker")
+        if os.path.isdir(sp_dir):
+            bus.status.emit("Đang nạp mô hình nhận diện giọng người nói…")
+            try:
+                self.spk = engine.SpeakerID(sp_dir)
+            except Exception as e:
+                msgs.append("Lỗi nạp mô hình nhận diện giọng: %s" % e)
         zp = os.path.join(md, "sensevoice")
         if os.path.isdir(zp):
             bus.status.emit("Đang nạp mô hình tiếng Trung / Quảng Đông…")
@@ -177,9 +187,12 @@ class Processor(threading.Thread):
             return "(%s chỉ dịch được khi có mạng)" % langs.name(src if not langs.NLLB.get(src) else tgt), False
         return "(Chưa dịch được: không có mạng và thiếu mô hình dịch offline)", False
 
-    def pick_speaker(self, lang):
+    def pick_speaker(self, lang, emb=None, dur=0.0):
         sm = self.app.cfg["speaker_mode"]
-        if sm == "manual":
+        if sm == "voice" and emb is not None:
+            self.diar.threshold = float(self.app.cfg.get("spk_threshold", 0.5))
+            sp = engine.speaker_name(self.diar.assign(emb, dur))
+        elif sm == "manual":
             sp = self.manual_speaker
         elif sm == "alternate":
             sp = "A" if self.last_speaker == "B" else "B"
@@ -188,7 +201,7 @@ class Processor(threading.Thread):
         self.last_speaker = sp
         return sp
 
-    def finish_turn(self, sp, lang, text, t, online, dur=0.0, uid=None, audio=None):
+    def finish_turn(self, sp, lang, text, t, online, dur=0.0, uid=None, audio=None, emb=None):
         fixed = self.app.cfg["lang_a"] or None
         if lang != "vi":
             self.known_a = lang
@@ -200,7 +213,7 @@ class Processor(threading.Thread):
             self.app.bus.status.emit("Đang dịch sang %s…" % langs.name(other_lang))
             other, on = self.translate(text, "vi", other_lang, online)
         turn = dict(speaker=sp, lang=lang, text=text, vi=vi, other=other,
-                    other_lang=other_lang, time=t, online=on, dur=dur, uid=uid, audio=audio)
+                    other_lang=other_lang, time=t, online=on, dur=dur, uid=uid, audio=audio, emb=emb)
         self.app.bus.turn.emit(turn)
 
     def recognize(self, audio, uid=None, early=False):
@@ -269,12 +282,25 @@ class Processor(threading.Thread):
         if _is_hallucination(text):
             return
         online = self.use_online()
-        sp = self.pick_speaker(lang)
+        emb = None
+        if self.spk is not None and self.app.cfg["speaker_mode"] == "voice":
+            try:
+                emb = self.spk.embed(audio)
+            except Exception:
+                emb = None
+        sp = self.pick_speaker(lang, emb, dur)
         self.app.bus.status.emit("Người %s (%s) – đang dịch…" % (sp, langs.name(lang)))
-        self.finish_turn(sp, lang, text, t0, online, dur, uid, audio)
+        self.finish_turn(sp, lang, text, t0, online, dur, uid, audio, emb)
 
-    def guess_speaker(self, lang):
+    def guess_speaker(self, lang, audio=None):
         sm = self.app.cfg["speaker_mode"]
+        if sm == "voice":
+            if self.spk is not None and audio is not None and len(audio) > engine.SR * 0.8:
+                try:
+                    return engine.speaker_name(self.diar.peek(self.spk.embed(audio)))
+                except Exception:
+                    pass
+            return "?"
         if sm == "manual":
             return self.manual_speaker
         if sm == "alternate":
@@ -320,7 +346,12 @@ class SettingsDlg(QDialog):
         self.font.setValue(int(cfg.get("font", 12)))
         lay.addRow("Khóa Gemini (miễn phí):", self.key)
         lay.addRow("Mô hình Gemini:", self.model)
+        self.thr = QSpinBox()
+        self.thr.setRange(30, 75)
+        self.thr.setValue(int(round(float(cfg.get("spk_threshold", 0.5)) * 100)))
+        self.thr.setToolTip("Thấp hơn: dễ gộp thành cùng 1 người. Cao hơn: dễ tách thành người mới.")
         lay.addRow("Cỡ chữ hội thoại:", self.font)
+        lay.addRow("Độ nhạy tách giọng (30–75, mặc định 50):", self.thr)
         lay.addRow("", self.tts)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
@@ -328,6 +359,7 @@ class SettingsDlg(QDialog):
         lay.addRow(bb)
 
     def apply(self):
+        self.cfg["spk_threshold"] = self.thr.value() / 100.0
         self.cfg["gemini_key"] = self.key.text().strip()
         self.cfg["gemini_model"] = self.model.text().strip() or "gemini-flash-latest"
         self.cfg["tts"] = self.tts.isChecked()
@@ -427,7 +459,8 @@ class Main(QMainWindow):
         r2 = QHBoxLayout()
         r2.addWidget(QLabel("Phân người nói:"))
         self.cb_spk = QComboBox()
-        for k, t in (("lang", "Tự nhận theo ngôn ngữ (Việt = B)"),
+        for k, t in (("voice", "Theo giọng nói – tự nhận A, B, C… (nhiều người)"),
+                     ("lang", "Tự nhận theo ngôn ngữ (Việt = B)"),
                      ("alternate", "Luân phiên A ↔ B"),
                      ("manual", "Chọn tay (bấm A / B)")):
             self.cb_spk.addItem(t, k)
@@ -513,8 +546,8 @@ class Main(QMainWindow):
         lv.addWidget(self.live_box)
         ti = QHBoxLayout()
         self.cb_type_sp = QComboBox()
-        self.cb_type_sp.addItem("Người A", "A")
-        self.cb_type_sp.addItem("Người B", "B")
+        for x in "ABCDEF":
+            self.cb_type_sp.addItem("Người " + x, x)
         self.ed = QLineEdit()
         self.ed.setPlaceholderText("Hoặc gõ câu cần dịch rồi nhấn Enter…")
         self.ed.returnPressed.connect(self.send_text)
@@ -529,7 +562,7 @@ class Main(QMainWindow):
         right = QWidget()
         rv = QVBoxLayout(right)
         rv.setContentsMargins(0, 0, 0, 0)
-        rv.addWidget(QLabel("<b>TÓM TẮT NỘI DUNG HAI NGƯỜI</b>"))
+        rv.addWidget(QLabel("<b>TÓM TẮT NỘI DUNG HỘI THOẠI</b>"))
         self.sum = QTextEdit()
         self.sum.setPlaceholderText("Bấm 'Tóm tắt' để tổng hợp nội dung hội thoại…")
         rv.addWidget(self.sum, 1)
@@ -551,7 +584,8 @@ class Main(QMainWindow):
         rp.addWidget(bstop)
         rp.addWidget(self.btn_voice)
         rv.addLayout(rp)
-        for text, fn in (("📝 Tóm tắt", self.do_summary), ("💾 Xuất Word", self.export_word),
+        for text, fn in (("👥 Xác định lại người nói", self.recluster), ("📝 Tóm tắt", self.do_summary),
+                         ("💾 Xuất Word", self.export_word),
                          ("📄 Xuất TXT", self.export_txt), ("🗑 Xóa hội thoại", self.clear)):
             b = QPushButton(text)
             b.clicked.connect(fn)
@@ -578,13 +612,20 @@ class Main(QMainWindow):
         self.cfg["silence"] = s
         self.sl_lbl.setText("%.1f giây" % s)
         if self.listener:
-            self.listener.seg.silence_sec = s
+            self.listener.seg.silence_sec = self.eff_silence()
         save_cfg(self.cfg)
+
+    def eff_silence(self):
+        """Chế độ theo giọng: tách câu ở khoảng nghỉ ngắn để bắt được lúc đổi người nói."""
+        s = self.cfg["silence"]
+        return min(s, 0.45) if self.cfg.get("speaker_mode") == "voice" else s
 
     def save_controls(self, *_):
         self.cfg["mode"] = self.cb_mode.currentData()
         self.cfg["lang_a"] = self.cb_lang.currentData()
         self.cfg["speaker_mode"] = self.cb_spk.currentData()
+        if self.listener:
+            self.listener.seg.silence_sec = self.eff_silence()
         self.cfg["device"] = self.cb_dev.currentData()
         self.cfg["live"] = self.chk_live.isChecked()
         if not self.cfg["live"]:
@@ -637,7 +678,7 @@ class Main(QMainWindow):
         try:
             vad_path = os.path.join(engine.models_dir(), "silero_vad.onnx")
             vad = engine.SileroVAD(vad_path) if os.path.isfile(vad_path) else engine.EnergyVAD()
-            seg = engine.Segmenter(vad, silence_sec=self.cfg["silence"])
+            seg = engine.Segmenter(vad, silence_sec=self.eff_silence())
             self.listener = engine.Listener(seg, self.proc.q, self.cb_dev.currentData())
             self.listener.start()
         except Exception as e:
@@ -699,11 +740,11 @@ class Main(QMainWindow):
                     self.early_lang[uid] = lang
                     if stage == 1 and probs:
                         self.proc.hints[uid] = (probs, max(probs.values()))
-                    sp = self.proc.guess_speaker(lang)
+                    sp = self.proc.guess_speaker(lang, part)
                     self.bus.early.emit(uid, "Người %s · %s" % (sp, langs.name(lang)))
                 else:
                     lang = self.early_lang.get(uid, "en")
-                    sp = self.proc.guess_speaker(lang)
+                    sp = self.proc.guess_speaker(lang, part)
                 if not live:
                     return
                 if not text:
@@ -789,10 +830,10 @@ class Main(QMainWindow):
     def turn_html(self, t, idx):
         hh = time.strftime("%H:%M:%S", time.localtime(t["time"]))
         tag = "online" if t["online"] else "offline"
-        if t["speaker"] == "A":
-            bg, border, align = "#e3f2fd", "#1e88e5", "left"
-        else:
-            bg, border, align = "#e8f5e9", "#43a047", "right"
+        pal = {"A": ("#e3f2fd", "#1e88e5"), "B": ("#e8f5e9", "#43a047"), "C": ("#fff3e0", "#ef6c00"),
+               "D": ("#f3e5f5", "#8e24aa"), "E": ("#e0f7fa", "#00838f"), "F": ("#fce4ec", "#c2185b")}
+        bg, border = pal.get(t["speaker"], ("#eceff1", "#546e7a"))
+        align = "right" if t["lang"] == "vi" else "left"
         e = html.escape
         src = "giọng nói" if t.get("audio") is not None else "nhập văn bản"
         head = (f"<span style='color:{border};font-weight:bold'>Người {t['speaker']}</span>"
@@ -880,6 +921,25 @@ class Main(QMainWindow):
     def on_voice_done(self):
         self.btn_voice.setEnabled(True)
         self.update_voice_btn()
+
+    def recluster(self):
+        """Gom nhóm lại giọng nói của toàn bộ hội thoại để xác định chính xác ai nói câu nào."""
+        idx = [i for i, t in enumerate(self.turns) if t.get("emb") is not None]
+        if len(idx) < 2:
+            self.lbl_status.setText("Cần ít nhất 2 câu nói bằng giọng (chế độ 'Theo giọng nói').")
+            return
+        d = self.proc.diar
+        d.threshold = float(self.cfg.get("spk_threshold", 0.5))
+        labs = d.recluster([self.turns[i]["emb"] for i in idx], [max(self.turns[i]["dur"], 0.3) for i in idx])
+        changed = 0
+        for i, l in zip(idx, labs):
+            sp = engine.speaker_name(l)
+            if self.turns[i]["speaker"] != sp:
+                changed += 1
+                self.turns[i]["speaker"] = sp
+        self.rerender()
+        self.autosave()
+        self.lbl_status.setText("👥 Đã xác định lại: %d người nói, sửa %d câu." % (len(set(labs)), changed))
 
     def on_play_status(self, s):
         self.lbl_status.setText(s)
@@ -992,6 +1052,7 @@ class Main(QMainWindow):
         self.chat.clear()
         self.sum.clear()
         self.proc.known_a = self.cfg["lang_a"] or None
+        self.proc.diar.reset()
         if hasattr(self, "_session"):
             del self._session
 
@@ -1016,6 +1077,8 @@ def selftest():
         out.append("nllb OK " + t.translate("Good morning, my friend.", "en", "vi"))
         out.append("s2t " + langs.s2t("广东话"))
         engine.SileroVAD(os.path.join(md, "silero_vad.onnx"))
+        sid = engine.SpeakerID(os.path.join(md, "speaker"))
+        out.append("speaker OK dim=%d" % len(sid.embed(np.random.randn(32000).astype(np.float32) * 0.1)))
         out.append("vad OK")
         import sounddevice, docx, edge_tts  # noqa
         v = player.ViVoice().generate("Xin chào, đây là giọng đọc tiếng Việt chuẩn.")

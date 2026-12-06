@@ -9,6 +9,8 @@ import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
 import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
@@ -45,6 +47,40 @@ class SpeechEngine(private val assets: AssetManager) {
     private var zhRec: OfflineRecognizer? = null
     private val zhLock = Any()
     val hasZh: Boolean get() = zhRec != null
+    private val spkEx = ArrayList<SpeakerEmbeddingExtractor>()
+    private val spkLock = Any()
+    val hasSpk: Boolean get() = spkEx.isNotEmpty()
+
+    /** Nạp mô hình nhận diện giọng người nói (2 mô hình kết hợp). */
+    fun loadSpk() {
+        for (n in listOf("speaker/eres2net.onnx", "speaker/titanet.onnx")) {
+            try {
+                spkEx.add(SpeakerEmbeddingExtractor(assets, SpeakerEmbeddingExtractorConfig(model = n, numThreads = 2)))
+            } catch (_: Throwable) {}
+        }
+    }
+
+    /** 'Dấu vân giọng' của một đoạn âm thanh. */
+    fun embed(samples: FloatArray): FloatArray? {
+        if (spkEx.isEmpty()) return null
+        synchronized(spkLock) {
+            val parts = spkEx.map { ex ->
+                val st = ex.createStream()
+                st.acceptWaveform(samples, SR)
+                st.inputFinished()
+                val v = ex.compute(st)
+                st.release()
+                var n = 0f; for (x in v) n += x * x
+                n = sqrt(n) + 1e-9f
+                val k = sqrt(spkEx.size.toFloat())
+                FloatArray(v.size) { v[it] / n / k }
+            }
+            val out = FloatArray(parts.sumOf { it.size })
+            var o = 0
+            for (p in parts) { p.copyInto(out, o); o += p.size }
+            return out
+        }
+    }
 
     private var thread: Thread? = null
 

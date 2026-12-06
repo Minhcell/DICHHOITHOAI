@@ -20,6 +20,8 @@ data class Turn(
     val time: Long,
     val online: Boolean,
     val audio: FloatArray? = null,   // giọng nói gốc đã ghi (để nghe lại); null nếu nhập bằng chữ
+    val emb: FloatArray? = null,     // dấu vân giọng (để xác định lại người nói)
+    val dur: Float = 0f,
 )
 
 object Summary {
@@ -66,7 +68,7 @@ object Summary {
         val t0 = turns.first().time; val t1 = turns.last().time
         val mins = maxOf(1L, (t1 - t0) / 60000)
         sb.append("• Thời gian: ${HM.format(Date(t0))} – ${HM.format(Date(t1))} (khoảng $mins phút), ${turns.size} lượt nói.\n")
-        for (sp in listOf("A", "B")) {
+        for (sp in turns.map { it.speaker }.distinct().sorted()) {
             val ts = turns.filter { it.speaker == sp }
             if (ts.isEmpty()) continue
             val lg = ts.groupingBy { it.lang }.eachCount().maxByOrNull { it.value }!!.key
@@ -75,7 +77,7 @@ object Summary {
         val kw = keywords(viAll)
         if (kw.isNotEmpty()) sb.append("• Từ khóa chính: ${kw.joinToString(", ")}.\n")
         sb.append("\n")
-        for (sp in listOf("A", "B")) {
+        for (sp in turns.map { it.speaker }.distinct().sorted()) {
             val ts = turns.filter { it.speaker == sp }
             if (ts.isEmpty()) continue
             val sents = ts.flatMap { Langs.splitSentences(it.vi) }
@@ -108,9 +110,9 @@ object Summary {
     }
 
     fun gemini(turns: List<Turn>, key: String, model: String): String {
-        val prompt = "Dưới đây là đoạn hội thoại giữa Người A và Người B (đã có bản dịch tiếng Việt). " +
-            "Hãy viết bằng tiếng Việt: 1) Tóm tắt chung 3-5 câu; 2) Ý chính Người A (gạch đầu dòng); " +
-            "3) Ý chính Người B (gạch đầu dòng); 4) Các thỏa thuận/việc cần làm (nếu có). " +
+        val prompt = "Dưới đây là đoạn hội thoại giữa nhiều người (Người A, B, C…, đã có bản dịch tiếng Việt). " +
+            "Hãy viết bằng tiếng Việt: 1) Tóm tắt chung 3-5 câu; 2) Ý chính của từng người (gạch đầu dòng); " +
+            "3) Các thỏa thuận/việc cần làm (nếu có). " +
             "Không bịa thêm thông tin.\n\n" + transcript(turns)
         val body = JSONObject().put("contents", JSONArray().put(
             JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))))

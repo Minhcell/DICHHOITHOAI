@@ -86,6 +86,13 @@ jobs:
           fi
           ls models/tts-vi
 
+      - name: Download mô hình nhận diện giọng người nói
+        run: |
+          mkdir -p models/speaker
+          [ -f models/speaker/eres2net.onnx ] || curl -sSL -o models/speaker/eres2net.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx
+          [ -f models/speaker/titanet.onnx ] || curl -sSL -o models/speaker/titanet.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx
+          ls -la models/speaker
+
       - name: Install deps
         run: |
           python -m pip install -q --upgrade pip
@@ -133,7 +140,8 @@ jobs:
           DỊCH HỘI THOẠI AI - BẢN PC
           1. Giải nén toàn bộ thư mục, chạy DichHoiThoai.exe (không cần cài đặt, chạy được trên máy không có mạng).
           2. Bấm BẮT ĐẦU NGHE (F5). Đang nói đã dịch liên tục (khung vàng); khi dừng/ngắt hơi thì bản dịch đầy đủ được chốt vào hội thoại.
-          3. Tự nhận theo ngôn ngữ: ai nói tiếng Việt là Người B, nói tiếng nước ngoài là Người A.
+          3. Phân người nói "Theo giọng nói" (mặc định): tự nhận diện giọng, đặt Người A, B, C… kể cả khi cùng 1 thứ tiếng.
+             Gán nhầm thì bấm "Xác định lại người nói". Tự nhận theo ngôn ngữ: tiếng Việt là Người B, tiếng nước ngoài là Người A.
              Chọn tay: bấm Người A / Người B (phím F1 / F2) trước khi nói.
           4. Có mạng: dịch online chính xác hơn. Không mạng: tự dịch offline bằng mô hình trong thư mục models.
           5. Bấm NGHE LẠI HỘI THOẠI (hoặc '🔊 nghe lại' ở từng câu) để nghe lại giọng nói gốc + bản dịch; câu nhập bằng chữ được đọc bằng giọng máy.
@@ -194,6 +202,9 @@ jobs:
           mv sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx main/assets/sensevoice/model.onnx
           mv sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/tokens.txt main/assets/sensevoice/tokens.txt
           rm -rf sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17 sv.tar.bz2
+          mkdir -p main/assets/speaker
+          curl -sSL -o main/assets/speaker/eres2net.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx
+          curl -sSL -o main/assets/speaker/titanet.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx
           get base nhanh
           get small chinhxac
           ls -laR main/jniLibs nhanh chinhxac main/assets

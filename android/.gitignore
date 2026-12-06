@@ -6,3 +6,4 @@ app/src/main/jniLibs/
 app/src/*/assets/whisper/
 app/src/main/assets/silero_vad.onnx
 app/src/main/assets/sensevoice/
+app/src/main/assets/speaker/

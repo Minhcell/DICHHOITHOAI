@@ -68,7 +68,7 @@ def extractive(turns):
     import time as _t
     lines.append(f"• Thời gian: {_t.strftime('%H:%M', _t.localtime(t0))} – "
                  f"{_t.strftime('%H:%M', _t.localtime(t1))} (khoảng {mins} phút), {len(turns)} lượt nói.")
-    for sp in ("A", "B"):
+    for sp in sorted(set(t["speaker"] for t in turns)):
         ts = [t for t in turns if t["speaker"] == sp]
         if not ts:
             continue
@@ -78,7 +78,7 @@ def extractive(turns):
     if kw:
         lines.append("• Từ khóa chính: " + ", ".join(kw) + ".")
     lines.append("")
-    for sp in ("A", "B"):
+    for sp in sorted(set(t["speaker"] for t in turns)):
         ts = [t for t in turns if t["speaker"] == sp]
         if not ts:
             continue
@@ -111,9 +111,9 @@ def transcript_text(turns, a_lang_name="", for_ai=False):
 
 def gemini(turns, api_key, model="gemini-flash-latest", timeout=40):
     convo = transcript_text(turns, for_ai=True)
-    prompt = ("Dưới đây là đoạn hội thoại giữa Người A và Người B (đã có bản dịch tiếng Việt). "
-              "Hãy viết bằng tiếng Việt: 1) Tóm tắt chung 3-5 câu; 2) Ý chính Người A (gạch đầu dòng); "
-              "3) Ý chính Người B (gạch đầu dòng); 4) Các thỏa thuận/việc cần làm (nếu có). "
+    prompt = ("Dưới đây là đoạn hội thoại giữa nhiều người (Người A, B, C…, đã có bản dịch tiếng Việt). "
+              "Hãy viết bằng tiếng Việt: 1) Tóm tắt chung 3-5 câu; 2) Ý chính của từng người (gạch đầu dòng); "
+              "3) Các thỏa thuận/việc cần làm (nếu có). "
               "Không bịa thêm thông tin.\n\n" + convo)
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key="
            + api_key)

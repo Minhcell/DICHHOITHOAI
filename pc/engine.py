@@ -438,3 +438,99 @@ def list_input_devices():
         return devs
     except Exception:
         return []
+
+
+# ---------------------------------------------------------------- Nhận diện người nói theo giọng
+class SpeakerID:
+    """Tạo 'dấu vân giọng' (embedding) cho mỗi câu nói – kết hợp 2 mô hình để phân biệt tốt hơn."""
+
+    def __init__(self, model_dir):
+        import sherpa_onnx
+        self.ex = []
+        for name in ("eres2net.onnx", "titanet.onnx"):
+            p = os.path.join(model_dir, name)
+            if os.path.isfile(p):
+                self.ex.append(sherpa_onnx.SpeakerEmbeddingExtractor(
+                    sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=p, num_threads=2)))
+        if not self.ex:
+            raise FileNotFoundError("Thiếu mô hình nhận diện giọng")
+        self.lock = threading.Lock()
+
+    def embed(self, audio):
+        vs = []
+        with self.lock:
+            for ex in self.ex:
+                st = ex.create_stream()
+                st.accept_waveform(SR, audio)
+                st.input_finished()
+                v = np.array(ex.compute(st), dtype=np.float32)
+                vs.append(v / (np.linalg.norm(v) + 1e-9))
+        v = np.concatenate(vs) / np.sqrt(len(vs))
+        return v
+
+
+class Diarizer:
+    """Gom các câu nói theo giọng: A, B, C, D… (không phụ thuộc ngôn ngữ)."""
+    MIN_NEW = 1.2      # câu ngắn hơn (giây) không tạo người nói mới (giọng chưa đủ tin cậy)
+
+    def __init__(self, threshold=0.5):
+        self.threshold = threshold
+        self.reset()
+
+    def reset(self):
+        self.cent = []     # tổng embedding * thời lượng của từng người
+        self.prev = None
+
+    def _sims(self, e):
+        return np.array([float(e @ (c / (np.linalg.norm(c) + 1e-9))) for c in self.cent])
+
+    def peek(self, e):
+        """Đoán người nói (không cập nhật) – dùng khi đang nói."""
+        if not self.cent:
+            return 0
+        s = self._sims(e)
+        b = int(np.argmax(s))
+        return b if s[b] >= self.threshold else len(self.cent)
+
+    def assign(self, e, dur):
+        if self.cent:
+            s = self._sims(e)
+            order = np.argsort(-s)
+            b = int(order[0])
+            # cùng mức giống nhau thì ưu tiên đổi lượt (hội thoại thường luân phiên)
+            if len(self.cent) > 1 and b == self.prev and s[b] - s[order[1]] < 0.03 and s[order[1]] >= self.threshold:
+                b = int(order[1])
+            if s[b] >= self.threshold or dur < self.MIN_NEW:
+                self.cent[b] = self.cent[b] + e * dur
+                self.prev = b
+                return b
+        self.cent.append(e * dur)
+        self.prev = len(self.cent) - 1
+        return self.prev
+
+    def recluster(self, embs, durs):
+        """Xác định lại toàn bộ hội thoại (gom nhóm lại từ đầu) -> danh sách chỉ số người nói."""
+        self.reset()
+        labs = [self.assign(e, d) for e, d in zip(embs, durs)]
+        # tinh chỉnh: gán lại mỗi câu về nhóm gần nhất, lặp vài lần
+        for _ in range(3):
+            C = []
+            for k in range(len(self.cent)):
+                c = sum((e * d for e, d, l in zip(embs, durs, labs) if l == k), np.zeros_like(embs[0]))
+                C.append(c / (np.linalg.norm(c) + 1e-9))
+            labs = [int(np.argmax([e @ c for c in C])) for e in embs]
+        # đánh số lại theo thứ tự xuất hiện
+        order = {}
+        out = []
+        for l in labs:
+            if l not in order:
+                order[l] = len(order)
+            out.append(order[l])
+        self.cent = [sum((e * d for e, d, l in zip(embs, durs, out) if l == k), np.zeros_like(embs[0]))
+                     for k in range(len(order))]
+        self.prev = out[-1] if out else None
+        return out
+
+
+def speaker_name(idx):
+    return "ABCDEFGHIJ"[idx] if idx < 10 else str(idx + 1)

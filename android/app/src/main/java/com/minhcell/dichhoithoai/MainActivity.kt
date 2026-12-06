@@ -92,8 +92,14 @@ class MainActivity : AppCompatActivity() {
     private val modeNames = listOf("Tự động (có mạng → online)", "Online", "Offline")
     private val langCodes = listOf("") + Langs.LIST.map { it.first }.filter { it != "vi" }
     private val langNames = listOf("🔎 Tự động nhận biết") + Langs.LIST.filter { it.first != "vi" }.map { it.second }
-    private val spkKeys = listOf("lang", "alternate", "manual")
-    private val spkNames = listOf("Tự nhận theo ngôn ngữ (Việt = B)", "Luân phiên A ↔ B", "Chọn tay (bấm A / B)")
+    private val spkKeys = listOf("voice", "lang", "alternate", "manual")
+    private val spkNames = listOf("Theo giọng nói – tự nhận A, B, C… (nhiều người)", "Tự nhận theo ngôn ngữ (Việt = B)",
+        "Luân phiên A ↔ B", "Chọn tay (bấm A / B)")
+    private val diar = Diarizer(0.5f)
+
+    /** Chế độ theo giọng: tách câu ở khoảng nghỉ ngắn để bắt được lúc đổi người nói. */
+    private fun effSilence(v: Float = prefs.getFloat("silence", 0.8f)): Float =
+        if ((prefs.getString("spk", "voice") ?: "voice") == "voice") minOf(v, 0.45f) else v
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -101,7 +107,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
         engine = SpeechEngine(assets)
-        engine.silenceSec = prefs.getFloat("silence", 0.8f)
+        engine.silenceSec = effSilence()
         tr = Translator(this)
         viTts = ViTts(this)
         Langs.loadS2T(assets)
@@ -116,6 +122,8 @@ class MainActivity : AppCompatActivity() {
             try {
                 engine.load()
                 ui.post { lblStatus.text = "Đang nạp mô hình tiếng Trung / Quảng Đông…" }
+                ui.post { lblStatus.text = "Đang nạp mô hình nhận diện giọng người nói…" }
+                try { engine.loadSpk() } catch (_: Throwable) {}
                 try { engine.loadZh() } catch (e: Throwable) {
                     ui.post { toast("Không nạp được mô hình tiếng Trung: ${e.message}") }
                 }
@@ -189,8 +197,9 @@ class MainActivity : AppCompatActivity() {
         root.addView(row(label("Chế độ: "), spMode, weights = floatArrayOf(0f, 1f)))
         root.addView(row(label("Người A nói: "), spLang, label("  B: Tiếng Việt", true), weights = floatArrayOf(0f, 1f, 0f)))
 
-        spSpeaker = spinner(spkNames, spkKeys.indexOf(prefs.getString("spk", "lang") ?: "lang")) {
+        spSpeaker = spinner(spkNames, spkKeys.indexOf(prefs.getString("spk", "voice") ?: "voice")) {
             prefs.edit().putString("spk", spkKeys[it]).apply()
+            engine.silenceSec = effSilence()
             rowManual.visibility = if (spkKeys[it] == "manual") View.VISIBLE else View.GONE
         }
         root.addView(row(label("Phân người nói: "), spSpeaker, weights = floatArrayOf(0f, 1f)))
@@ -198,26 +207,27 @@ class MainActivity : AppCompatActivity() {
         btnA = Button(this).apply { text = "NGƯỜI A ĐANG NÓI"; setOnClickListener { setManual("A") } }
         btnB = Button(this).apply { text = "NGƯỜI B ĐANG NÓI"; setOnClickListener { setManual("B") } }
         rowManual = row(btnA, btnB, weights = floatArrayOf(1f, 1f))
-        rowManual.visibility = if (prefs.getString("spk", "lang") == "manual") View.VISIBLE else View.GONE
+        rowManual.visibility = if (prefs.getString("spk", "voice") == "manual") View.VISIBLE else View.GONE
         root.addView(rowManual)
         setManual("A")
 
         seek = SeekBar(this).apply {
             max = 21
-            progress = ((engine.silenceSec * 10).toInt() - 4).coerceIn(0, 21)
+            progress = ((prefs.getFloat("silence", 0.8f) * 10).toInt() - 4).coerceIn(0, 21)
         }
         lblSeek = label("")
         seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
                 val v = (p + 4) / 10f
-                engine.silenceSec = v
+                prefs.edit().putFloat("silence", v).apply()
+                engine.silenceSec = effSilence(v)
                 lblSeek.text = String.format(Locale.US, "%.1f giây", v)
                 prefs.edit().putFloat("silence", v).apply()
             }
             override fun onStartTrackingTouch(s: SeekBar?) {}
             override fun onStopTrackingTouch(s: SeekBar?) {}
         })
-        lblSeek.text = String.format(Locale.US, "%.1f giây", engine.silenceSec)
+        lblSeek.text = String.format(Locale.US, "%.1f giây", prefs.getFloat("silence", 0.8f))
         root.addView(row(label("Chốt câu khi im lặng: "), seek, lblSeek, weights = floatArrayOf(0f, 1f, 0f)))
 
         lblStatus = label("", true, 13f)
@@ -353,7 +363,7 @@ class MainActivity : AppCompatActivity() {
                     val r = recognize(audio, !live)
                     lang = r.first; text = r.second
                     earlyLang[uid] = lang
-                    earlyText[uid] = "Người ${guessSpeaker(lang)} · ${Langs.name(lang)}"
+                    earlyText[uid] = "Người ${guessSpeaker(lang, audio)} · ${Langs.name(lang)}"
                     if (earlyText.size > 50) earlyText.clear()
                 } else {
                     lang = earlyLang[uid] ?: "en"
@@ -363,7 +373,7 @@ class MainActivity : AppCompatActivity() {
                     text = text.trim()
                     if (text.isNotEmpty() && uid !in finalUids) {
                         val online = useOnline()
-                        val sp = guessSpeaker(lang)
+                        val sp = guessSpeaker(lang, audio)
                         val pre = if (cut) "… " else ""
                         val body = if (lang != "vi") {
                             val vi = tr.translate(text, lang, "vi", online).first
@@ -394,7 +404,11 @@ class MainActivity : AppCompatActivity() {
         return if (lang in Langs.TRAD) Langs.s2t(t) else t
     }
 
-    private fun guessSpeaker(lang: String): String = when (spkMode()) {
+    private fun guessSpeaker(lang: String, audio: FloatArray? = null): String = when (spkMode()) {
+        "voice" -> {
+            val e = if (audio != null && audio.size > SpeechEngine.SR * 0.8) engine.embed(audio) else null
+            if (e != null) Diarizer.name(diar.peek(e)) else if (engine.hasSpk) "?" else if (lang == "vi") "B" else "A"
+        }
         "manual" -> manualSpeaker
         "alternate" -> if (lastSpeaker == "B") "A" else "B"
         else -> if (lang == "vi") "B" else "A"
@@ -492,11 +506,24 @@ class MainActivity : AppCompatActivity() {
         if (text.trim(' ', '.', ',', '!', '?', '…', '。', '，', '！', '？').isEmpty()) return
         val low = text.lowercase()
         if (low.length < 80 && hallu.any { low.contains(it) }) return
-        val sp = pickSpeaker(lang)
-        finishTurn(sp, lang, text, tEnd - (dur * 1000).toLong(), useOnline(), uid, samples)
+        val emb = if (spkMode() == "voice") try { engine.embed(samples) } catch (_: Throwable) { null } else null
+        val sp = pickSpeaker(lang, emb, dur)
+        finishTurn(sp, lang, text, tEnd - (dur * 1000).toLong(), useOnline(), uid, samples, emb, dur)
     }
 
-    private fun pickSpeaker(lang: String): String {
+    private fun pickSpeaker(lang: String, emb: FloatArray? = null, dur: Float = 0f): String {
+        val sp = when {
+            spkMode() == "voice" && emb != null -> {
+                diar.threshold = prefs.getInt("spk_thr", 50) / 100f
+                Diarizer.name(diar.assign(emb, dur))
+            }
+            else -> pickSpeakerBasic(lang)
+        }
+        lastSpeaker = sp
+        return sp
+    }
+
+    private fun pickSpeakerBasic(lang: String): String {
         val sp = when (spkMode()) {
             "manual" -> manualSpeaker
             "alternate" -> if (lastSpeaker == "B") "A" else "B"
@@ -507,17 +534,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun finishTurn(sp: String, lang: String, text: String, t: Long, online: Boolean, uid: Int = -1,
-                           audio: FloatArray? = null) {
+                           audio: FloatArray? = null, emb: FloatArray? = null, dur: Float = 0f) {
         val fixed = fixedA()
         setBusy("Người $sp (${Langs.name(lang)}) – đang dịch…")
         val turn = if (lang != "vi") {
             knownA = lang
             val (vi, on) = tr.translate(text, lang, "vi", online)
-            Turn(sp, lang, text, vi, "", "", t, on, audio)
+            Turn(sp, lang, text, vi, "", "", t, on, audio, emb, dur)
         } else {
             val target = fixed.ifEmpty { knownA ?: "en" }
             val (o, on) = tr.translate(text, "vi", target, online)
-            Turn(sp, lang, text, text, o, target, t, on, audio)
+            Turn(sp, lang, text, text, o, target, t, on, audio, emb, dur)
         }
         ui.post {
             if (uid >= 0) {
@@ -558,17 +585,21 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ hiển thị
     private fun addBubble(t: Turn, idx: Int) {
-        val isA = t.speaker == "A"
+        val pal = mapOf("A" to Triple("#e3f2fd", "#90caf9", "#1565c0"), "B" to Triple("#e8f5e9", "#a5d6a7", "#2e7d32"),
+            "C" to Triple("#fff3e0", "#ffcc80", "#e65100"), "D" to Triple("#f3e5f5", "#ce93d8", "#6a1b9a"),
+            "E" to Triple("#e0f7fa", "#80deea", "#00838f"), "F" to Triple("#fce4ec", "#f48fb1", "#ad1457"))
+        val (cBg, cBorder, cText) = pal[t.speaker] ?: Triple("#eceff1", "#b0bec5", "#455a64")
+        val isA = t.lang != "vi"
         val fs = prefs.getInt("font", 16).toFloat()
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = roundBg(if (isA) "#e3f2fd" else "#e8f5e9", 12, if (isA) "#90caf9" else "#a5d6a7")
+            background = roundBg(cBg, 12, cBorder)
         }
         val head = TextView(this).apply {
             text = "Người ${t.speaker} · ${Langs.name(t.lang)} · ${Summary.hms(t.time)} · ${if (t.online) "online" else "offline"} · ${if (t.audio != null) "giọng nói" else "nhập văn bản"} · câu $idx"
             textSize = fs - 4
-            setTextColor(Color.parseColor(if (isA) "#1565c0" else "#2e7d32"))
+            setTextColor(Color.parseColor(cText))
             setTypeface(typeface, Typeface.BOLD)
         }
         box.addView(head)
@@ -748,6 +779,21 @@ class MainActivity : AppCompatActivity() {
         ttsLatches.clear()
     }
 
+    /** Gom nhóm lại giọng nói toàn bộ hội thoại để xác định chính xác ai nói câu nào. */
+    private fun recluster() {
+        val idx = turns.indices.filter { turns[it].emb != null }
+        if (idx.size < 2) { toast("Cần ít nhất 2 câu nói bằng giọng (chế độ 'Theo giọng nói')"); return }
+        diar.threshold = prefs.getInt("spk_thr", 50) / 100f
+        val labs = diar.recluster(idx.map { turns[it].emb!! }, idx.map { maxOf(turns[it].dur, 0.3f) })
+        var changed = 0
+        idx.forEachIndexed { k, i ->
+            val sp = Diarizer.name(labs[k])
+            if (turns[i].speaker != sp) { turns[i] = turns[i].copy(speaker = sp); changed++ }
+        }
+        rerender(); autosave()
+        toast("Đã xác định lại: ${labs.toSet().size} người nói, sửa $changed câu")
+    }
+
     private fun downloadViVoice(after: (() -> Unit)? = null) {
         if (!tr.internetOk()) { toast("Cần kết nối mạng để tải giọng đọc tiếng Việt"); return }
         toast("Đang tải giọng đọc tiếng Việt…")
@@ -891,6 +937,7 @@ class MainActivity : AppCompatActivity() {
         menu.add(0, 5, 4, "Xóa hội thoại")
         menu.add(0, 6, 5, "Hướng dẫn")
         menu.add(0, 7, 3, "Tải giọng đọc tiếng Việt chuẩn")
+        menu.add(0, 8, 0, "👥 Xác định lại người nói")
         return true
     }
 
@@ -902,10 +949,11 @@ class MainActivity : AppCompatActivity() {
             4 -> settings()
             5 -> AlertDialog.Builder(this).setMessage("Xóa toàn bộ hội thoại hiện tại?")
                 .setPositiveButton("Xóa") { _, _ ->
-                    stopPlay(); turns.clear(); chat.removeAllViews(); lastSummary = ""; sessionName = null
+                    stopPlay(); turns.clear(); chat.removeAllViews(); lastSummary = ""; sessionName = null; diar.reset()
                     knownA = fixedA().ifEmpty { null }
                 }.setNegativeButton("Hủy", null).show()
             6 -> AlertDialog.Builder(this).setTitle("Hướng dẫn").setMessage(HELP).setPositiveButton("OK", null).show()
+            8 -> recluster()
             7 -> if (viTts.installed()) {
                 AlertDialog.Builder(this).setTitle("Giọng đọc tiếng Việt")
                     .setMessage("Đã có giọng đọc tiếng Việt chuẩn trên máy (đọc offline).")
@@ -962,13 +1010,16 @@ class MainActivity : AppCompatActivity() {
         l.addView(label("Khóa Gemini:")); l.addView(key)
         l.addView(label("Mô hình Gemini:")); l.addView(model)
         l.addView(label("Cỡ chữ hội thoại (12–28):")); l.addView(font)
+        val thr = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(prefs.getInt("spk_thr", 50).toString()) }
+        l.addView(label("Độ nhạy tách giọng người nói (30–75, mặc định 50; thấp = dễ gộp, cao = dễ tách):")); l.addView(thr)
         l.addView(cbTts)
         AlertDialog.Builder(this).setTitle("Cài đặt").setView(l)
             .setPositiveButton("Lưu") { _, _ ->
                 prefs.edit().putString("gemini_key", key.text.toString().trim())
                     .putString("gemini_model", model.text.toString().trim().ifEmpty { "gemini-flash-latest" })
                     .putBoolean("tts", cbTts.isChecked)
-                    .putInt("font", (font.text.toString().toIntOrNull() ?: 16).coerceIn(12, 28)).apply()
+                    .putInt("font", (font.text.toString().toIntOrNull() ?: 16).coerceIn(12, 28))
+                    .putInt("spk_thr", (thr.text.toString().toIntOrNull() ?: 50).coerceIn(30, 75)).apply()
                 rerender()
             }.setNegativeButton("Hủy", null).show()
     }
@@ -984,7 +1035,8 @@ class MainActivity : AppCompatActivity() {
     companion object {
         const val HELP = "1. Bấm 🎙 BẮT ĐẦU NGHE, đặt điện thoại giữa hai người.\n" +
             "2. Đang nói đã dịch liên tục (khung vàng, cập nhật ~1,5 giây/lần). Khi người nói dừng (mặc định 0,8 giây) hoặc ngắt hơi sau câu dài, bản dịch đầy đủ được chốt vào hội thoại – không thiếu từ.\n" +
-            "3. 'Tự nhận theo ngôn ngữ': ai nói tiếng Việt là Người B, nói tiếng nước ngoài là Người A. " +
+            "3. 'Theo giọng nói' (mặc định): app nhận diện giọng từng người, tự đặt Người A, B, C… kể cả khi cùng nói 1 thứ tiếng, nhiều người cũng được. " +
+            "Nếu gán nhầm, vào ⋮ → Xác định lại người nói. 'Tự nhận theo ngôn ngữ': ai nói tiếng Việt là Người B, tiếng nước ngoài là Người A. " +
             "Câu của A được dịch sang tiếng Việt; câu của B được dịch sang ngôn ngữ của A.\n" +
             "4. Chọn sẵn 'Người A nói' nếu biết trước ngôn ngữ để nhận biết chính xác hơn.\n" +
             "5. Chế độ Offline: nhận dạng giọng nói chạy trên máy; dịch offline cần tải gói ngôn ngữ 1 lần (⋮ → Tải gói dịch offline). " +
