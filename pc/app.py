@@ -25,7 +25,7 @@ import player
 
 APP_NAME = "Dịch Hội Thoại AI"
 VERSION = "1.0.0"
-TITLE = "DỊCH HỘI THOẠI AI"
+COPYRIGHT = "copyright@ by Minh Hotboy"
 
 DEFAULT_CFG = {
     "mode": "auto",            # auto | online | offline
@@ -380,6 +380,10 @@ class Main(QMainWindow):
         root = QWidget()
         v = QVBoxLayout(root)
         v.setContentsMargins(8, 8, 8, 4)
+        top = QLabel(COPYRIGHT)
+        top.setAlignment(Qt.AlignCenter)
+        top.setStyleSheet("color:#1565c0;font-size:13px;font-weight:bold")
+        v.addWidget(top)
 
         # Hàng 1: điều khiển chính
         r1 = QHBoxLayout()
@@ -551,10 +555,6 @@ class Main(QMainWindow):
         sp.setStretchFactor(1, 2)
         v.addWidget(sp, 1)
 
-        foot = QLabel(TITLE)
-        foot.setAlignment(Qt.AlignCenter)
-        foot.setStyleSheet("color:#1565c0;font-size:13px;font-weight:bold;letter-spacing:1px")
-        v.addWidget(foot)
         self.setCentralWidget(root)
         self.on_silence(self.sl.value())
         self.apply_font()

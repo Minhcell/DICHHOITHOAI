@@ -173,6 +173,9 @@ class MainActivity : AppCompatActivity() {
         root.orientation = LinearLayout.VERTICAL
         root.setPadding(dp(8), dp(6), dp(8), dp(4))
         root.setBackgroundColor(Color.parseColor("#fafafa"))
+        root.addView(label("copyright@ by Minh Hotboy", true, 13f).apply {
+            gravity = Gravity.CENTER; setTextColor(Color.parseColor("#1565c0")); setPadding(0, 0, 0, dp(4))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         spMode = spinner(modeNames, modeKeys.indexOf(prefs.getString("mode", "auto") ?: "auto")) {
             prefs.edit().putString("mode", modeKeys[it]).apply()
@@ -277,10 +280,6 @@ class MainActivity : AppCompatActivity() {
         (r.getChildAt(3).layoutParams as LinearLayout.LayoutParams).width = dp(6)
         root.addView(r, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)))
 
-        val foot = label("DỊCH HỘI THOẠI AI", true, 13f).apply {
-            gravity = Gravity.CENTER; setTextColor(Color.parseColor("#1565c0"))
-        }
-        root.addView(foot, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         return root
     }
 

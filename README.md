@@ -11,4 +11,4 @@ App dịch hội thoại giữa 2 người (A nói tiếng nước ngoài, B nó
 
 Build tự động bằng GitHub Actions khi đẩy tag `v*`.
 
-COPYRIGHT BY @ THANH MINH - ĐỘI 1 - PA06
+copyright@ by Minh Hotboy
