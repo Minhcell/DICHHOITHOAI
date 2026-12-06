@@ -105,6 +105,10 @@ jobs:
             app.py
           cp icon.ico dist/DichHoiThoai/
           cp -r ../models dist/DichHoiThoai/models
+          powershell -Command "Start-Process -FilePath dist/DichHoiThoai/DichHoiThoai.exe -ArgumentList '--selftest' -Wait"
+          cat dist/DichHoiThoai/selftest.txt
+          grep -q PASS dist/DichHoiThoai/selftest.txt
+          rm -f dist/DichHoiThoai/selftest.txt
           cat > dist/DichHoiThoai/HUONG_DAN.txt <<'TXT'
           DỊCH HỘI THOẠI AI - BẢN PC
           1. Giải nén toàn bộ thư mục, chạy DichHoiThoai.exe (không cần cài đặt, chạy được trên máy không có mạng).

@@ -832,7 +832,33 @@ class Main(QMainWindow):
         e.accept()
 
 
+def selftest():
+    """Kiểm tra bản exe: nạp đủ mô hình, dịch thử, ghi kết quả ra selftest.txt."""
+    out = []
+    try:
+        import numpy as np
+        md = engine.models_dir()
+        r = engine.Recognizer(os.path.join(md, "whisper"))
+        out.append("whisper OK %s" % list(r.detect(np.zeros(16000, np.float32)).items())[:1])
+        z = engine.ChineseASR(os.path.join(md, "sensevoice"))
+        out.append("sensevoice OK %s" % (z.transcribe(np.zeros(16000, np.float32)),))
+        t = engine.OfflineTranslator(os.path.join(md, "nllb"))
+        out.append("nllb OK " + t.translate("Good morning, my friend.", "en", "vi"))
+        out.append("s2t " + langs.s2t("广东话"))
+        engine.SileroVAD(os.path.join(md, "silero_vad.onnx"))
+        out.append("vad OK")
+        import sounddevice, docx  # noqa
+        out.append("PASS")
+    except Exception:
+        out.append("FAIL\n" + traceback.format_exc())
+    with open(os.path.join(engine.base_dir(), "selftest.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(out))
+
+
 def main():
+    if "--selftest" in sys.argv:
+        selftest()
+        return
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     ico = os.path.join(engine.base_dir(), "icon.ico")
