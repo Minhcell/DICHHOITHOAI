@@ -21,10 +21,11 @@ from PySide6.QtWidgets import (
 import engine
 import langs
 import summary
+import player
 
 APP_NAME = "Dịch Hội Thoại AI"
 VERSION = "1.0.0"
-COPYRIGHT = "COPYRIGHT BY @ THANH MINH - ĐỘI 1 - PA06"
+TITLE = "DỊCH HỘI THOẠI AI"
 
 DEFAULT_CFG = {
     "mode": "auto",            # auto | online | offline
@@ -78,6 +79,7 @@ class Bus(QObject):
     error = Signal(str)
     early = Signal(int, str)
     live = Signal(int, str)
+    play_status = Signal(str)
 
 
 # ------------------------------------------------------------------ Bộ xử lý
@@ -185,7 +187,7 @@ class Processor(threading.Thread):
         self.last_speaker = sp
         return sp
 
-    def finish_turn(self, sp, lang, text, t, online, dur=0.0, uid=None):
+    def finish_turn(self, sp, lang, text, t, online, dur=0.0, uid=None, audio=None):
         fixed = self.app.cfg["lang_a"] or None
         if lang != "vi":
             self.known_a = lang
@@ -197,7 +199,7 @@ class Processor(threading.Thread):
             self.app.bus.status.emit("Đang dịch sang %s…" % langs.name(other_lang))
             other, on = self.translate(text, "vi", other_lang, online)
         turn = dict(speaker=sp, lang=lang, text=text, vi=vi, other=other,
-                    other_lang=other_lang, time=t, online=on, dur=dur, uid=uid)
+                    other_lang=other_lang, time=t, online=on, dur=dur, uid=uid, audio=audio)
         self.app.bus.turn.emit(turn)
 
     def recognize(self, audio, uid=None, early=False):
@@ -268,7 +270,7 @@ class Processor(threading.Thread):
         online = self.use_online()
         sp = self.pick_speaker(lang)
         self.app.bus.status.emit("Người %s (%s) – đang dịch…" % (sp, langs.name(lang)))
-        self.finish_turn(sp, lang, text, t0, online, dur, uid)
+        self.finish_turn(sp, lang, text, t0, online, dur, uid, audio)
 
     def guess_speaker(self, lang):
         sm = self.app.cfg["speaker_mode"]
@@ -352,6 +354,8 @@ class Main(QMainWindow):
         self.bus.error.connect(self.on_error)
         self.bus.early.connect(self.on_early)
         self.bus.live.connect(self.on_live)
+        self.bus.play_status.connect(self.on_play_status)
+        self.player = player.Player(lambda: self.proc.use_online(), self.bus.play_status.emit, self._mute)
         self.early_lang = {}
         self.early_last = {}
         self.final_uids = set()
@@ -491,6 +495,8 @@ class Main(QMainWindow):
         lv.addWidget(QLabel("<b>NỘI DUNG HỘI THOẠI (từng câu)</b>"))
         self.chat = QTextBrowser()
         self.chat.setOpenExternalLinks(False)
+        self.chat.setOpenLinks(False)
+        self.chat.anchorClicked.connect(self.on_anchor)
         lv.addWidget(self.chat, 1)
         self.live_box = QLabel()
         self.live_box.setWordWrap(True)
@@ -522,6 +528,18 @@ class Main(QMainWindow):
         self.sum.setPlaceholderText("Bấm 'Tóm tắt' để tổng hợp nội dung hội thoại…")
         rv.addWidget(self.sum, 1)
         rb = QHBoxLayout()
+        rp = QHBoxLayout()
+        self.btn_play = QPushButton("🔊 NGHE LẠI HỘI THOẠI")
+        self.btn_play.setMinimumHeight(34)
+        self.btn_play.setStyleSheet("QPushButton{background:#6a1b9a;color:white;font-weight:bold;"
+                                    "border-radius:6px;padding:4px 12px}")
+        self.btn_play.clicked.connect(self.play_all)
+        bstop = QPushButton("⏹ Dừng phát")
+        bstop.setMinimumHeight(34)
+        bstop.clicked.connect(self.player_stop)
+        rp.addWidget(self.btn_play, 1)
+        rp.addWidget(bstop)
+        rv.addLayout(rp)
         for text, fn in (("📝 Tóm tắt", self.do_summary), ("💾 Xuất Word", self.export_word),
                          ("📄 Xuất TXT", self.export_txt), ("🗑 Xóa hội thoại", self.clear)):
             b = QPushButton(text)
@@ -533,9 +551,9 @@ class Main(QMainWindow):
         sp.setStretchFactor(1, 2)
         v.addWidget(sp, 1)
 
-        foot = QLabel(COPYRIGHT)
+        foot = QLabel(TITLE)
         foot.setAlignment(Qt.AlignCenter)
-        foot.setStyleSheet("color:#78909c;font-size:10px")
+        foot.setStyleSheet("color:#1565c0;font-size:13px;font-weight:bold;letter-spacing:1px")
         v.addWidget(foot)
         self.setCentralWidget(root)
         self.on_silence(self.sl.value())
@@ -769,8 +787,10 @@ class Main(QMainWindow):
         else:
             bg, border, align = "#e8f5e9", "#43a047", "right"
         e = html.escape
+        src = "giọng nói" if t.get("audio") is not None else "nhập văn bản"
         head = (f"<span style='color:{border};font-weight:bold'>Người {t['speaker']}</span>"
-                f" <span style='color:#607d8b'>· {e(langs.name(t['lang']))} · {hh} · {tag} · câu {idx}</span>")
+                f" <span style='color:#607d8b'>· {e(langs.name(t['lang']))} · {hh} · {tag} · {src} · câu {idx}</span>"
+                f" &nbsp;<a href='play:{idx - 1}' style='color:#6a1b9a;text-decoration:none'>🔊 nghe lại</a>")
         if t["lang"] != "vi":
             body = (f"<div style='color:#37474f'>{e(t['text'])}</div>"
                     f"<div style='margin-top:4px'><b>🇻🇳 {e(t['vi'])}</b></div>")
@@ -796,6 +816,34 @@ class Main(QMainWindow):
             self.chat.moveCursor(QTextCursor.End)
             self.chat.insertHtml(self.turn_html(t, i))
             self.chat.insertHtml("<br>")
+
+    # ---------------------------------------------------------- nghe lại hội thoại
+    def _mute(self, on):
+        if self.listener:
+            self.listener.muted = on
+
+    def play_all(self):
+        if not self.turns:
+            self.lbl_status.setText("Chưa có hội thoại để nghe lại.")
+            return
+        self.player.play_turns(self.turns, 0)
+
+    def player_stop(self):
+        self.player.stop()
+
+    def on_anchor(self, url):
+        s = url.toString()
+        if s.startswith("play:"):
+            try:
+                i = int(s[5:])
+            except ValueError:
+                return
+            if 0 <= i < len(self.turns):
+                self.player.play_turns(self.turns, i, only_one=True)
+
+    def on_play_status(self, s):
+        self.lbl_status.setText(s)
+        self.busy = self.player.playing
 
     def speak(self, t):
         text = t["vi"] if t["lang"] != "vi" else t["other"]
@@ -913,6 +961,7 @@ class Main(QMainWindow):
         if self.turns and QMessageBox.question(self, APP_NAME, "Xóa toàn bộ hội thoại hiện tại?") \
                 != QMessageBox.Yes:
             return
+        self.player.stop()
         self.turns = []
         self.chat.clear()
         self.sum.clear()
@@ -942,7 +991,7 @@ def selftest():
         out.append("s2t " + langs.s2t("广东话"))
         engine.SileroVAD(os.path.join(md, "silero_vad.onnx"))
         out.append("vad OK")
-        import sounddevice, docx  # noqa
+        import sounddevice, docx, edge_tts, player  # noqa
         out.append("PASS")
     except Exception:
         out.append("FAIL\n" + traceback.format_exc())

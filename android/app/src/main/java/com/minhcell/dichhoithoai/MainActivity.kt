@@ -85,6 +85,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnMic: Button
     private lateinit var edInput: EditText
     private lateinit var liveBox: TextView
+    private lateinit var btnPlay: Button
 
     private val modeKeys = listOf("auto", "online", "offline")
     private val modeNames = listOf("Tự động (có mạng → online)", "Online", "Offline")
@@ -265,12 +266,19 @@ class MainActivity : AppCompatActivity() {
             background = roundBg("#43a047", 24)
             setOnClickListener { doSummary() }
         }
-        val r = row(btnMic, View(this), bSum, weights = floatArrayOf(2f, 0f, 1f))
-        (r.getChildAt(1).layoutParams as LinearLayout.LayoutParams).width = dp(8)
+        btnPlay = Button(this).apply {
+            text = "🔊 NGHE LẠI"
+            setTextColor(Color.WHITE)
+            background = roundBg("#6a1b9a", 24)
+            setOnClickListener { if (playing) stopPlay() else playTurns(0, false) }
+        }
+        val r = row(btnMic, View(this), btnPlay, View(this), bSum, weights = floatArrayOf(1.6f, 0f, 1.2f, 0f, 1.2f))
+        (r.getChildAt(1).layoutParams as LinearLayout.LayoutParams).width = dp(6)
+        (r.getChildAt(3).layoutParams as LinearLayout.LayoutParams).width = dp(6)
         root.addView(r, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)))
 
-        val foot = label("COPYRIGHT BY @ THANH MINH - ĐỘI 1 - PA06", size = 10f).apply {
-            gravity = Gravity.CENTER; setTextColor(Color.parseColor("#90a4ae"))
+        val foot = label("DỊCH HỘI THOẠI AI", true, 13f).apply {
+            gravity = Gravity.CENTER; setTextColor(Color.parseColor("#1565c0"))
         }
         root.addView(foot, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         return root
@@ -484,7 +492,7 @@ class MainActivity : AppCompatActivity() {
         val low = text.lowercase()
         if (low.length < 80 && hallu.any { low.contains(it) }) return
         val sp = pickSpeaker(lang)
-        finishTurn(sp, lang, text, tEnd - (dur * 1000).toLong(), useOnline(), uid)
+        finishTurn(sp, lang, text, tEnd - (dur * 1000).toLong(), useOnline(), uid, samples)
     }
 
     private fun pickSpeaker(lang: String): String {
@@ -497,17 +505,18 @@ class MainActivity : AppCompatActivity() {
         return sp
     }
 
-    private fun finishTurn(sp: String, lang: String, text: String, t: Long, online: Boolean, uid: Int = -1) {
+    private fun finishTurn(sp: String, lang: String, text: String, t: Long, online: Boolean, uid: Int = -1,
+                           audio: FloatArray? = null) {
         val fixed = fixedA()
         setBusy("Người $sp (${Langs.name(lang)}) – đang dịch…")
         val turn = if (lang != "vi") {
             knownA = lang
             val (vi, on) = tr.translate(text, lang, "vi", online)
-            Turn(sp, lang, text, vi, "", "", t, on)
+            Turn(sp, lang, text, vi, "", "", t, on, audio)
         } else {
             val target = fixed.ifEmpty { knownA ?: "en" }
             val (o, on) = tr.translate(text, "vi", target, online)
-            Turn(sp, lang, text, text, o, target, t, on)
+            Turn(sp, lang, text, text, o, target, t, on, audio)
         }
         ui.post {
             if (uid >= 0) {
@@ -556,7 +565,7 @@ class MainActivity : AppCompatActivity() {
             background = roundBg(if (isA) "#e3f2fd" else "#e8f5e9", 12, if (isA) "#90caf9" else "#a5d6a7")
         }
         val head = TextView(this).apply {
-            text = "Người ${t.speaker} · ${Langs.name(t.lang)} · ${Summary.hms(t.time)} · ${if (t.online) "online" else "offline"} · câu $idx"
+            text = "Người ${t.speaker} · ${Langs.name(t.lang)} · ${Summary.hms(t.time)} · ${if (t.online) "online" else "offline"} · ${if (t.audio != null) "giọng nói" else "nhập văn bản"} · câu $idx"
             textSize = fs - 4
             setTextColor(Color.parseColor(if (isA) "#1565c0" else "#2e7d32"))
             setTypeface(typeface, Typeface.BOLD)
@@ -580,6 +589,14 @@ class MainActivity : AppCompatActivity() {
         val lp = LinearLayout.LayoutParams((resources.displayMetrics.widthPixels * 0.86).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
         lp.gravity = if (isA) Gravity.START else Gravity.END
         lp.topMargin = dp(6)
+        box.addView(TextView(this).apply {
+            text = "🔊 Nghe lại câu này"
+            textSize = fs - 3
+            setTextColor(Color.parseColor("#6a1b9a"))
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(6), dp(8), 0)
+            setOnClickListener { playTurns(idx - 1, true) }
+        })
         chat.addView(box, lp)
         scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
     }
@@ -587,6 +604,135 @@ class MainActivity : AppCompatActivity() {
     private fun rerender() {
         chat.removeAllViews()
         turns.forEachIndexed { i, t -> addBubble(t, i + 1) }
+    }
+
+    // ------------------------------------------------------------------ nghe lại hội thoại
+    private val playExec = Executors.newSingleThreadExecutor()
+    @Volatile private var playing = false
+    @Volatile private var stopReq = false
+    private var playTts: TextToSpeech? = null
+    @Volatile private var playTtsReady = false
+    private val ttsLatches = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
+    @Volatile private var track: android.media.AudioTrack? = null
+
+    private fun ensurePlayTts() {
+        if (playTts != null) return
+        val ready = java.util.concurrent.CountDownLatch(1)
+        ui.post {
+            playTts = TextToSpeech(this) { st ->
+                playTtsReady = st == TextToSpeech.SUCCESS
+                playTts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(id: String?) {}
+                    override fun onDone(id: String?) { id?.let { ttsLatches.remove(it)?.countDown() } }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(id: String?) { id?.let { ttsLatches.remove(it)?.countDown() } }
+                    override fun onStop(id: String?, interrupted: Boolean) { id?.let { ttsLatches.remove(it)?.countDown() } }
+                })
+                ready.countDown()
+            }
+        }
+        ready.await(8, java.util.concurrent.TimeUnit.SECONDS)
+    }
+
+    private fun ttsLocale(lang: String): Locale = when (lang) {
+        "zh", "zh-sc", "zh-db", "wuu" -> Locale.SIMPLIFIED_CHINESE
+        "zh-Hant", "nan", "zh-teo", "hak" -> Locale.TRADITIONAL_CHINESE
+        "yue" -> Locale.forLanguageTag("yue-HK")
+        "tl" -> Locale.forLanguageTag("fil-PH")
+        "vi" -> Locale.forLanguageTag("vi-VN")
+        else -> Locale.forLanguageTag(lang)
+    }
+
+    /** Đọc 1 câu bằng giọng máy và chờ đọc xong. */
+    private fun sayBlocking(text: String, lang: String) {
+        if (text.isBlank() || stopReq) return
+        ensurePlayTts()
+        val e = playTts ?: return
+        if (!playTtsReady) return
+        var loc = ttsLocale(lang)
+        if (e.isLanguageAvailable(loc) < TextToSpeech.LANG_AVAILABLE && lang == "yue") loc = Locale.TRADITIONAL_CHINESE
+        if (e.isLanguageAvailable(loc) < TextToSpeech.LANG_AVAILABLE) {
+            setBusy("⚠ Máy chưa có giọng đọc ${Langs.name(lang)} (Cài đặt > Chuyển văn bản thành giọng nói)")
+            Thread.sleep(1200)
+            return
+        }
+        e.language = loc
+        val id = "p" + System.nanoTime()
+        val latch = java.util.concurrent.CountDownLatch(1)
+        ttsLatches[id] = latch
+        e.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+        latch.await(60, java.util.concurrent.TimeUnit.SECONDS)
+    }
+
+    /** Phát giọng nói gốc đã ghi (PCM float 16 kHz). */
+    private fun playPcm(a: FloatArray) {
+        if (stopReq || a.isEmpty()) return
+        val sr = SpeechEngine.SR
+        val pcm = ShortArray(a.size) { (a[it].coerceIn(-1f, 1f) * 32767).toInt().toShort() }
+        val minBuf = android.media.AudioTrack.getMinBufferSize(sr, android.media.AudioFormat.CHANNEL_OUT_MONO,
+            android.media.AudioFormat.ENCODING_PCM_16BIT)
+        @Suppress("DEPRECATION")
+        val t = android.media.AudioTrack(android.media.AudioManager.STREAM_MUSIC, sr,
+            android.media.AudioFormat.CHANNEL_OUT_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT,
+            maxOf(minBuf, 8192), android.media.AudioTrack.MODE_STREAM)
+        track = t
+        try {
+            t.play()
+            var off = 0
+            while (off < pcm.size && !stopReq) {
+                val n = t.write(pcm, off, minOf(4096, pcm.size - off))
+                if (n <= 0) break
+                off += n
+            }
+            if (!stopReq) Thread.sleep(250)
+        } finally {
+            try { t.stop(); t.release() } catch (_: Throwable) {}
+            track = null
+        }
+    }
+
+    /** Nghe lại: câu gốc (giọng đã ghi, hoặc đọc chữ nếu nhập văn bản) rồi đến bản dịch. */
+    private fun playTurns(start: Int, onlyOne: Boolean) {
+        if (turns.isEmpty()) { toast("Chưa có hội thoại để nghe lại."); return }
+        stopPlay()
+        val list = ArrayList(turns)
+        playExec.execute {
+            stopReq = false
+            playing = true
+            engine.muted = true
+            ui.post { btnPlay.text = "⏹ DỪNG PHÁT"; btnPlay.background = roundBg("#e53935", 24) }
+            try {
+                val end = if (onlyOne) minOf(start + 1, list.size) else list.size
+                for (i in start until end) {
+                    if (stopReq) break
+                    val t = list[i]
+                    setBusy("🔊 Câu ${i + 1}/${list.size} – Người ${t.speaker} (${Langs.name(t.lang)}): câu gốc")
+                    if (t.audio != null) playPcm(t.audio) else sayBlocking(t.text, t.lang)
+                    if (stopReq) break
+                    val (txt, lg) = if (t.lang != "vi") t.vi to "vi" else t.other to t.otherLang
+                    if (txt.isNotBlank() && !txt.startsWith("(")) {
+                        setBusy("🔊 Câu ${i + 1}/${list.size} – bản dịch ${Langs.name(lg)}")
+                        sayBlocking(txt, lg)
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                playing = false
+                ui.postDelayed({ engine.muted = false }, 300)
+                setBusy(null)
+                ui.post {
+                    btnPlay.text = "🔊 NGHE LẠI"; btnPlay.background = roundBg("#6a1b9a", 24)
+                    if (!engine.running) lblStatus.text = if (stopReq) "⏹ Đã dừng phát." else "🔊 Đã phát xong."
+                }
+            }
+        }
+    }
+
+    private fun stopPlay() {
+        stopReq = true
+        try { playTts?.stop() } catch (_: Throwable) {}
+        for (l in ttsLatches.values) l.countDown()
+        ttsLatches.clear()
     }
 
     private fun speak(t: Turn) {
@@ -719,7 +865,7 @@ class MainActivity : AppCompatActivity() {
             4 -> settings()
             5 -> AlertDialog.Builder(this).setMessage("Xóa toàn bộ hội thoại hiện tại?")
                 .setPositiveButton("Xóa") { _, _ ->
-                    turns.clear(); chat.removeAllViews(); lastSummary = ""; sessionName = null
+                    stopPlay(); turns.clear(); chat.removeAllViews(); lastSummary = ""; sessionName = null
                     knownA = fixedA().ifEmpty { null }
                 }.setNegativeButton("Hủy", null).show()
             6 -> AlertDialog.Builder(this).setTitle("Hướng dẫn").setMessage(HELP).setPositiveButton("OK", null).show()
@@ -786,6 +932,8 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         engine.stop()
         tts?.shutdown()
+        stopPlay()
+        playTts?.shutdown()
         super.onDestroy()
     }
 
@@ -800,6 +948,7 @@ class MainActivity : AppCompatActivity() {
             "Duy Ngô Nhĩ và H'Mông chưa có mô hình nhận giọng nói – gõ chữ để dịch.\n" +
             "Tiếng Trung: tự phân biệt Phổ thông và Quảng Đông; chọn sẵn phồn thể / Mân Nam / Triều Châu / Hakka ở mục 'Người A nói' để hiển thị và dịch đúng kiểu chữ.\n" +
             "6. Bấm 📝 TÓM TẮT để tổng hợp nội dung hai người. Có khóa Gemini (miễn phí) thì tóm tắt bằng AI khi online.\n" +
-            "7. Lịch sử tự lưu; ⋮ → Lưu vào Download để lấy file TXT."
+            "7. Bấm 🔊 NGHE LẠI để nghe lại cả hội thoại (giọng nói gốc + đọc bản dịch), hoặc bấm '🔊 Nghe lại câu này' dưới từng câu. Câu nhập bằng chữ sẽ được đọc bằng giọng máy.\n" +
+            "8. Lịch sử tự lưu; ⋮ → Lưu vào Download để lấy file TXT."
     }
 }

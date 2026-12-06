@@ -19,6 +19,7 @@ data class Turn(
     val otherLang: String,
     val time: Long,
     val online: Boolean,
+    val audio: FloatArray? = null,   // giọng nói gốc đã ghi (để nghe lại); null nếu nhập bằng chữ
 )
 
 object Summary {

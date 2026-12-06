@@ -107,7 +107,7 @@ jobs:
           cd pc
           pyinstaller --noconfirm --windowed --name DichHoiThoai --icon icon.ico \
             --collect-all faster_whisper --collect-all ctranslate2 --collect-binaries onnxruntime \
-            --collect-all _sounddevice_data --collect-all sherpa_onnx --add-data "s2t.txt:." --hidden-import sentencepiece --hidden-import pyttsx3.drivers.sapi5 \
+            --collect-all _sounddevice_data --collect-all sherpa_onnx --collect-all edge_tts --collect-data certifi --hidden-import comtypes.client --add-data "s2t.txt:." --hidden-import sentencepiece --hidden-import pyttsx3.drivers.sapi5 \
             --exclude-module torch --exclude-module transformers --exclude-module tensorflow \
             app.py
           cp icon.ico dist/DichHoiThoai/
@@ -123,7 +123,8 @@ jobs:
           3. Tự nhận theo ngôn ngữ: ai nói tiếng Việt là Người B, nói tiếng nước ngoài là Người A.
              Chọn tay: bấm Người A / Người B (phím F1 / F2) trước khi nói.
           4. Có mạng: dịch online chính xác hơn. Không mạng: tự dịch offline bằng mô hình trong thư mục models.
-          5. Bấm Tóm tắt để tổng hợp nội dung hai người; Xuất Word / TXT để lưu biên bản. Lịch sử tự lưu trong thư mục LichSu.
+          5. Bấm NGHE LẠI HỘI THOẠI (hoặc '🔊 nghe lại' ở từng câu) để nghe lại giọng nói gốc + bản dịch; câu nhập bằng chữ được đọc bằng giọng máy.
+          6. Bấm Tóm tắt để tổng hợp nội dung hai người; Xuất Word / TXT để lưu biên bản. Lịch sử tự lưu trong thư mục LichSu.
           TXT
           cd dist
           7z a -tzip -mx=3 "../../DichHoiThoai_PC_v${APP_VER}.zip" DichHoiThoai > /dev/null
