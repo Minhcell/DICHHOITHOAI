@@ -127,13 +127,13 @@ jobs:
           6. Bấm Tóm tắt để tổng hợp nội dung hai người; Xuất Word / TXT để lưu biên bản. Lịch sử tự lưu trong thư mục LichSu.
           TXT
           cd dist
-          7z a -tzip -mx=3 "../../DichHoiThoai_PC_v${APP_VER}.zip" DichHoiThoai > /dev/null
+          7z a -tzip -mx=3 "../../DichHoiThoai_PC.zip" DichHoiThoai > /dev/null
           ls -la ../..
 
       - uses: actions/upload-artifact@v4
         with:
           name: pc
-          path: DichHoiThoai_PC_v*.zip
+          path: DichHoiThoai_PC.zip
           compression-level: 0
 
   android:
@@ -190,8 +190,8 @@ jobs:
           cd android
           gradle --no-daemon assembleNhanhRelease assembleChinhxacRelease -PappVersion=${APP_VER} -PappCode=${GITHUB_RUN_NUMBER}
           mkdir -p ../out
-          cp app/build/outputs/apk/nhanh/release/*.apk ../out/DichHoiThoai_Android_Nhanh_v${APP_VER}.apk
-          cp app/build/outputs/apk/chinhxac/release/*.apk ../out/DichHoiThoai_Android_ChinhXac_v${APP_VER}.apk
+          cp app/build/outputs/apk/nhanh/release/*.apk ../out/DichHoiThoai_Android_Nhanh.apk
+          cp app/build/outputs/apk/chinhxac/release/*.apk ../out/DichHoiThoai_Android_ChinhXac.apk
           ls -la ../out
 
       - uses: actions/upload-artifact@v4
@@ -221,6 +221,6 @@ jobs:
           files: dist/*
           body: |
             **Dịch Hội Thoại AI** – dịch hội thoại 2 người sang tiếng Việt, offline + online.
-            - `DichHoiThoai_PC_v*.zip`: bản Windows, giải nén chạy `DichHoiThoai.exe` (đã kèm mô hình AI, chạy offline được).
-            - `DichHoiThoai_Android_Nhanh_*.apk`: điện thoại cấu hình vừa (nhận dạng nhanh).
-            - `DichHoiThoai_Android_ChinhXac_*.apk`: điện thoại mạnh (nhận dạng chính xác hơn, nhất là tiếng Việt).
+            - `DichHoiThoai_PC.zip`: bản Windows, giải nén chạy `DichHoiThoai.exe` (đã kèm mô hình AI, chạy offline được).
+            - `DichHoiThoai_Android_Nhanh.apk`: điện thoại cấu hình vừa (nhận dạng nhanh).
+            - `DichHoiThoai_Android_ChinhXac.apk`: điện thoại mạnh (nhận dạng chính xác hơn, nhất là tiếng Việt).
