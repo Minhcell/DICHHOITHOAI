@@ -87,6 +87,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var edInput: EditText
     private lateinit var liveBox: TextView
     private lateinit var btnPlay: Button
+    private lateinit var spOut: Spinner
+    private val outNames = listOf(
+        "Tắt – chỉ hiện chữ",
+        "Loa ngoài – mọi người cùng nghe",
+        "Tai nghe chia đôi – mỗi người đeo 1 bên tai",
+        "Người Việt đeo tai nghe – người nước ngoài nghe loa",
+        "Người nước ngoài đeo tai nghe – người Việt nghe loa",
+    )
 
     private val modeKeys = listOf("auto", "online", "offline")
     private val modeNames = listOf("Tự động (có mạng → online)", "Online", "Offline")
@@ -95,7 +103,14 @@ class MainActivity : AppCompatActivity() {
     private val spkKeys = listOf("voice", "lang", "alternate", "manual")
     private val spkNames = listOf("Theo giọng nói – tự nhận A, B, C… (nhiều người)", "Tự nhận theo ngôn ngữ (Việt = B)",
         "Luân phiên A ↔ B", "Chọn tay (bấm A / B)")
-    private val diar = Diarizer(0.5f)
+    private val diar = Diarizer(0.45f)
+    @Volatile private var lastQuestion = false
+    @Volatile private var asker = -1
+    @Volatile private var lastIdx = -1
+    private fun isQuestion(t: String): Boolean {
+        val x = t.trim().trimEnd('"', '\'', '”', '」', '』', ')')
+        return x.endsWith("?") || x.endsWith("？") || x.endsWith("吗") || x.endsWith("嗎")
+    }
 
     /** Chế độ theo giọng: tách câu ở khoảng nghỉ ngắn để bắt được lúc đổi người nói. */
     private fun effSilence(v: Float = prefs.getFloat("silence", 0.8f)): Float =
@@ -106,6 +121,9 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
+        if (prefs.getInt("cfg_ver", 0) < 2) {   // bản cũ: chuyển sang phân người theo giọng
+            prefs.edit().putString("spk", "voice").putInt("spk_thr", 45).putInt("cfg_ver", 2).apply()
+        }
         engine = SpeechEngine(assets)
         engine.silenceSec = effSilence()
         tr = Translator(this)
@@ -257,6 +275,20 @@ class MainActivity : AppCompatActivity() {
             }
         }
         root.addView(cbLive)
+
+        // ---- phát bản dịch qua tai nghe Bluetooth / loa
+        spOut = spinner(outNames, prefs.getInt("out_mode", 0)) {
+            prefs.edit().putInt("out_mode", it).apply()
+            if (it >= 2 && headsetDevice() == null) toast("Chưa thấy tai nghe – bấm 🎧 để kết nối tai nghe Bluetooth")
+        }
+        val bBt = Button(this).apply {
+            text = "🎧"
+            setOnClickListener {
+                try { startActivity(Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)) }
+                catch (_: Exception) { toast("Không mở được cài đặt Bluetooth") }
+            }
+        }
+        root.addView(row(label("Phát bản dịch: "), spOut, bBt, weights = floatArrayOf(0f, 1f, 0f)))
 
         edInput = EditText(this).apply {
             hint = "Gõ câu cần dịch…"
@@ -507,15 +539,22 @@ class MainActivity : AppCompatActivity() {
         val low = text.lowercase()
         if (low.length < 80 && hallu.any { low.contains(it) }) return
         val emb = if (spkMode() == "voice") try { engine.embed(samples) } catch (_: Throwable) { null } else null
+        lastIdx = -1
         val sp = pickSpeaker(lang, emb, dur)
+        val q = isQuestion(text)
+        lastQuestion = q
+        if (q && lastIdx >= 0) asker = lastIdx
         finishTurn(sp, lang, text, tEnd - (dur * 1000).toLong(), useOnline(), uid, samples, emb, dur)
     }
 
     private fun pickSpeaker(lang: String, emb: FloatArray? = null, dur: Float = 0f): String {
         val sp = when {
             spkMode() == "voice" && emb != null -> {
-                diar.threshold = prefs.getInt("spk_thr", 50) / 100f
-                Diarizer.name(diar.assign(emb, dur))
+                diar.threshold = prefs.getInt("spk_thr", 45) / 100f
+                val idx = diar.assign(emb, dur, lastQuestion, asker >= 0)
+                if (asker >= 0 && idx == asker) asker = -1
+                lastIdx = idx
+                Diarizer.name(idx)
             }
             else -> pickSpeakerBasic(lang)
         }
@@ -554,7 +593,8 @@ class MainActivity : AppCompatActivity() {
             turns.add(turn)
             addBubble(turn, turns.size)
             autosave()
-            if (prefs.getBoolean("tts", false)) speak(turn)
+            if (prefs.getInt("out_mode", 0) != 0) speakTranslation(turn)
+            else if (prefs.getBoolean("tts", false)) speak(turn)
         }
     }
 
@@ -783,8 +823,9 @@ class MainActivity : AppCompatActivity() {
     private fun recluster() {
         val idx = turns.indices.filter { turns[it].emb != null }
         if (idx.size < 2) { toast("Cần ít nhất 2 câu nói bằng giọng (chế độ 'Theo giọng nói')"); return }
-        diar.threshold = prefs.getInt("spk_thr", 50) / 100f
-        val labs = diar.recluster(idx.map { turns[it].emb!! }, idx.map { maxOf(turns[it].dur, 0.3f) })
+        diar.threshold = prefs.getInt("spk_thr", 45) / 100f
+        val labs = diar.recluster(idx.map { turns[it].emb!! }, idx.map { maxOf(turns[it].dur, 0.3f) },
+            idx.map { isQuestion(turns[it].text) })
         var changed = 0
         idx.forEachIndexed { k, i ->
             val sp = Diarizer.name(labs[k])
@@ -805,6 +846,139 @@ class MainActivity : AppCompatActivity() {
                 toast(if (ok) "Đã tải xong giọng đọc tiếng Việt chuẩn" else "Tải giọng đọc thất bại, thử lại sau")
                 if (ok) after?.invoke()
             }
+        }
+    }
+
+    // ------------------------------------------------------------------ phát bản dịch qua tai nghe / loa
+    private val am by lazy { getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager }
+
+    private fun headsetDevice(): android.media.AudioDeviceInfo? {
+        val types = mutableListOf(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES, android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            android.media.AudioDeviceInfo.TYPE_USB_HEADSET)
+        if (Build.VERSION.SDK_INT >= 31) types.add(0, android.media.AudioDeviceInfo.TYPE_BLE_HEADSET)
+        val devs = am.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)
+        for (t in types) devs.firstOrNull { it.type == t }?.let { return it }
+        return null
+    }
+
+    private fun speakerDevice(): android.media.AudioDeviceInfo? =
+        am.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)
+            .firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+
+    /** Đọc WAV PCM 16-bit -> (mẫu float mono, tần số). */
+    private fun readWav(f: File): Pair<FloatArray, Int>? {
+        return try {
+            val b = f.readBytes()
+            val bb = java.nio.ByteBuffer.wrap(b).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            var pos = 12; var sr = 22050; var ch = 1; var dataOff = -1; var dataLen = 0
+            while (pos + 8 <= b.size) {
+                val id = String(b, pos, 4, Charsets.US_ASCII); val len = bb.getInt(pos + 4)
+                if (id == "fmt ") { ch = bb.getShort(pos + 10).toInt(); sr = bb.getInt(pos + 12) }
+                if (id == "data") { dataOff = pos + 8; dataLen = minOf(len, b.size - dataOff); break }
+                pos += 8 + len + (len and 1)
+            }
+            if (dataOff < 0) return null
+            val n = dataLen / 2 / ch
+            val out = FloatArray(n) { i -> var s = 0f; for (c in 0 until ch) s += bb.getShort(dataOff + (i * ch + c) * 2) / 32768f; s / ch }
+            out to sr
+        } catch (e: Exception) { null }
+    }
+
+    /** Tạo âm thanh cho 1 câu: tiếng Việt dùng giọng chuẩn (nếu đã tải), ngôn ngữ khác dùng giọng của điện thoại. */
+    private fun ttsPcm(text: String, lang: String): Pair<FloatArray, Int>? {
+        if (lang == "vi") viTts.generate(text)?.let { return it to viTts.sampleRate }
+        ensurePlayTts()
+        val e = playTts ?: return null
+        if (!playTtsReady) return null
+        var loc = ttsLocale(lang)
+        if (e.isLanguageAvailable(loc) < TextToSpeech.LANG_AVAILABLE && lang == "yue") loc = Locale.TRADITIONAL_CHINESE
+        if (e.isLanguageAvailable(loc) < TextToSpeech.LANG_AVAILABLE) return null
+        val f = File(cacheDir, "tts_${System.nanoTime()}.wav")
+        val id = "f" + System.nanoTime()
+        val latch = java.util.concurrent.CountDownLatch(1)
+        ttsLatches[id] = latch
+        synchronized(e) {
+            e.language = loc
+            e.synthesizeToFile(text, Bundle(), f, id)
+        }
+        latch.await(60, java.util.concurrent.TimeUnit.SECONDS)
+        val r = readWav(f)
+        f.delete()
+        return r
+    }
+
+    /** Phát PCM tới thiết bị chỉ định. pan: 0 = cả 2 tai, -1 = chỉ tai trái, 1 = chỉ tai phải. */
+    private fun playRouted(a: FloatArray, sr: Int, pan: Int, device: android.media.AudioDeviceInfo?) {
+        if (a.isEmpty()) return
+        val stereo = pan != 0
+        val chMask = if (stereo) android.media.AudioFormat.CHANNEL_OUT_STEREO else android.media.AudioFormat.CHANNEL_OUT_MONO
+        val pcm = if (!stereo) ShortArray(a.size) { (a[it].coerceIn(-1f, 1f) * 32767).toInt().toShort() }
+        else ShortArray(a.size * 2) { j ->
+            val v = (a[j / 2].coerceIn(-1f, 1f) * 32767).toInt().toShort()
+            val left = j % 2 == 0
+            if ((pan < 0 && left) || (pan > 0 && !left)) v else 0.toShort()
+        }
+        val minBuf = android.media.AudioTrack.getMinBufferSize(sr, chMask, android.media.AudioFormat.ENCODING_PCM_16BIT)
+        val t = android.media.AudioTrack.Builder()
+            .setAudioAttributes(android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setAudioFormat(android.media.AudioFormat.Builder()
+                .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT).setSampleRate(sr).setChannelMask(chMask).build())
+            .setBufferSizeInBytes(maxOf(minBuf, 16384))
+            .setTransferMode(android.media.AudioTrack.MODE_STREAM)
+            .build()
+        try {
+            if (device != null) t.setPreferredDevice(device)
+            t.play()
+            var off = 0
+            while (off < pcm.size) {
+                val n = t.write(pcm, off, minOf(4096, pcm.size - off))
+                if (n <= 0) break
+                off += n
+            }
+            Thread.sleep(300)
+        } finally {
+            try { t.stop(); t.release() } catch (_: Throwable) {}
+        }
+    }
+
+    /** Đọc bản dịch của 1 câu tới đúng người nghe theo chế độ đã chọn. */
+    private fun speakTranslation(turn: Turn) {
+        val mode = prefs.getInt("out_mode", 0)
+        val (text, lang) = if (turn.lang != "vi") turn.vi to "vi" else turn.other to turn.otherLang
+        if (text.isBlank() || text.startsWith("(")) return
+        val forVietnamese = lang == "vi"     // người nghe là người Việt?
+        playExec.execute {
+            try {
+                val pcm = ttsPcm(text, lang)
+                if (pcm == null) {
+                    setBusy("⚠ Máy chưa có giọng đọc ${Langs.name(lang)}"); Thread.sleep(1200); setBusy(null); return@execute
+                }
+                val hs = headsetDevice()
+                val spk = speakerDevice()
+                val swap = prefs.getBoolean("swap_lr", false)
+                var pan = 0
+                val dev: android.media.AudioDeviceInfo? = when (mode) {
+                    1 -> spk
+                    2 -> { pan = if (forVietnamese != swap) -1 else 1; hs }
+                    3 -> if (forVietnamese) hs else spk
+                    4 -> if (forVietnamese) spk else hs
+                    else -> null
+                }
+                val toSpeaker = dev == null || dev.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                if (toSpeaker) engine.muted = true          // loa ngoài: tạm tắt micro để không dịch lại tiếng loa
+                val who = if (forVietnamese) "người Việt" else "người nói ${Langs.name(lang)}"
+                val where = when {
+                    pan < 0 -> "tai trái"; pan > 0 -> "tai phải"
+                    toSpeaker -> "loa"; else -> "tai nghe"
+                }
+                setBusy("🔈 Đọc bản dịch cho $who ($where)…")
+                playRouted(pcm.first, pcm.second, pan, dev)
+                if (toSpeaker) ui.postDelayed({ engine.muted = false }, 250)
+            } catch (_: Throwable) {
+            } finally { if (pending.get() == 0) setBusy(null) }
         }
     }
 
@@ -949,7 +1123,7 @@ class MainActivity : AppCompatActivity() {
             4 -> settings()
             5 -> AlertDialog.Builder(this).setMessage("Xóa toàn bộ hội thoại hiện tại?")
                 .setPositiveButton("Xóa") { _, _ ->
-                    stopPlay(); turns.clear(); chat.removeAllViews(); lastSummary = ""; sessionName = null; diar.reset()
+                    stopPlay(); turns.clear(); chat.removeAllViews(); lastSummary = ""; sessionName = null; diar.reset(); asker = -1; lastQuestion = false
                     knownA = fixedA().ifEmpty { null }
                 }.setNegativeButton("Hủy", null).show()
             6 -> AlertDialog.Builder(this).setTitle("Hướng dẫn").setMessage(HELP).setPositiveButton("OK", null).show()
@@ -1010,14 +1184,17 @@ class MainActivity : AppCompatActivity() {
         l.addView(label("Khóa Gemini:")); l.addView(key)
         l.addView(label("Mô hình Gemini:")); l.addView(model)
         l.addView(label("Cỡ chữ hội thoại (12–28):")); l.addView(font)
-        val thr = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(prefs.getInt("spk_thr", 50).toString()) }
-        l.addView(label("Độ nhạy tách giọng người nói (30–75, mặc định 50; thấp = dễ gộp, cao = dễ tách):")); l.addView(thr)
+        val thr = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(prefs.getInt("spk_thr", 45).toString()) }
+        l.addView(label("Độ nhạy tách giọng người nói (30–75, mặc định 45; thấp = dễ gộp, cao = dễ tách):")); l.addView(thr)
+        val cbSwap = CheckBox(this).apply { text = "Tai nghe chia đôi: đổi bên (người Việt tai PHẢI, người nước ngoài tai TRÁI)"; isChecked = prefs.getBoolean("swap_lr", false) }
         l.addView(cbTts)
+        l.addView(cbSwap)
         AlertDialog.Builder(this).setTitle("Cài đặt").setView(l)
             .setPositiveButton("Lưu") { _, _ ->
                 prefs.edit().putString("gemini_key", key.text.toString().trim())
                     .putString("gemini_model", model.text.toString().trim().ifEmpty { "gemini-flash-latest" })
                     .putBoolean("tts", cbTts.isChecked)
+                    .putBoolean("swap_lr", cbSwap.isChecked)
                     .putInt("font", (font.text.toString().toIntOrNull() ?: 16).coerceIn(12, 28))
                     .putInt("spk_thr", (thr.text.toString().toIntOrNull() ?: 50).coerceIn(30, 75)).apply()
                 rerender()
@@ -1046,6 +1223,8 @@ class MainActivity : AppCompatActivity() {
             "6. Bấm 📝 TÓM TẮT để tổng hợp nội dung hai người. Có khóa Gemini (miễn phí) thì tóm tắt bằng AI khi online.\n" +
             "7. ⋮ → Tải giọng đọc tiếng Việt chuẩn (1 lần, ~60 MB) để nghe lại phát âm tiếng Việt chuẩn, đọc offline.\n" +
             "Bấm 🔊 NGHE LẠI để nghe lại cả hội thoại (giọng nói gốc + đọc bản dịch), hoặc bấm '🔊 Nghe lại câu này' dưới từng câu. Câu nhập bằng chữ sẽ được đọc bằng giọng máy.\n" +
-            "8. Lịch sử tự lưu; ⋮ → Lưu vào Download để lấy file TXT."
+            "8. Phát bản dịch: Loa ngoài (mọi người cùng nghe); Tai nghe chia đôi (2 người mỗi người đeo 1 bên tai nghe Bluetooth – mặc định tai TRÁI là người Việt, tai PHẢI là người nước ngoài, đổi trong Cài đặt); " +
+            "hoặc 1 người đeo tai nghe, người kia nghe loa. Bấm 🎧 để kết nối tai nghe Bluetooth.\n" +
+            "9. Lịch sử tự lưu; ⋮ → Lưu vào Download để lấy file TXT."
     }
 }

@@ -31,7 +31,12 @@ DEFAULT_CFG = {
     "mode": "auto",            # auto | online | offline
     "lang_a": "",              # "" = tự động
     "speaker_mode": "voice",   # voice | lang | alternate | manual
-    "spk_threshold": 0.5,      # độ giống giọng để coi là cùng 1 người
+    "spk_threshold": 0.45,     # độ giống giọng để coi là cùng 1 người
+    "cfg_ver": 2,
+    "out_mode": 0,             # 0 tắt | 1 loa | 2 tai nghe chia đôi | 3 Việt đeo tai nghe | 4 nước ngoài đeo tai nghe
+    "dev_headset": None,
+    "dev_speaker": None,
+    "swap_lr": False,
     "silence": 0.8,
     "device": None,
     "gemini_key": "",
@@ -40,6 +45,19 @@ DEFAULT_CFG = {
     "font": 12,
     "live": True,              # dịch liên tục khi đang nói
 }
+
+
+def list_output_devices():
+    try:
+        import sounddevice as sd
+        out, seen = [], set()
+        for i, d in enumerate(sd.query_devices()):
+            if d.get("max_output_channels", 0) > 0 and d["name"] not in seen:
+                seen.add(d["name"])
+                out.append((i, d["name"]))
+        return out
+    except Exception:
+        return []
 
 
 def cfg_path():
@@ -61,6 +79,10 @@ def load_cfg():
             cfg.update(json.load(f))
     except Exception:
         pass
+    if int(cfg.get("cfg_ver", 0)) < 2:     # bản cũ: chuyển sang phân người theo giọng
+        cfg["speaker_mode"] = "voice"
+        cfg["spk_threshold"] = 0.45
+        cfg["cfg_ver"] = 2
     return cfg
 
 
@@ -95,6 +117,9 @@ class Processor(threading.Thread):
         self.zh = None
         self.spk = None
         self.diar = engine.Diarizer(0.5)
+        self.last_question = False
+        self.asker = None
+        self._last_idx = None
         self.hints = {}
         self.known_a = None
         self.last_speaker = "B"
@@ -190,8 +215,12 @@ class Processor(threading.Thread):
     def pick_speaker(self, lang, emb=None, dur=0.0):
         sm = self.app.cfg["speaker_mode"]
         if sm == "voice" and emb is not None:
-            self.diar.threshold = float(self.app.cfg.get("spk_threshold", 0.5))
-            sp = engine.speaker_name(self.diar.assign(emb, dur))
+            self.diar.threshold = float(self.app.cfg.get("spk_threshold", 0.45))
+            idx = self.diar.assign(emb, dur, self.last_question, self.asker is not None)
+            if self.asker is not None and idx == self.asker:
+                self.asker = None       # người hỏi nói tiếp -> hết lượt trả lời
+            sp = engine.speaker_name(idx)
+            self._last_idx = idx
         elif sm == "manual":
             sp = self.manual_speaker
         elif sm == "alternate":
@@ -288,7 +317,12 @@ class Processor(threading.Thread):
                 emb = self.spk.embed(audio)
             except Exception:
                 emb = None
+        self._last_idx = None
         sp = self.pick_speaker(lang, emb, dur)
+        q = is_question(text)
+        self.last_question = q
+        if q and self._last_idx is not None:
+            self.asker = self._last_idx
         self.app.bus.status.emit("Người %s (%s) – đang dịch…" % (sp, langs.name(lang)))
         self.finish_turn(sp, lang, text, t0, online, dur, uid, audio, emb)
 
@@ -317,6 +351,11 @@ class Processor(threading.Thread):
             lang = fixed or self.known_a or ("vi" if sp == "B" else "en")
         self.last_speaker = sp
         self.finish_turn(sp, lang, text, t, self.use_online())
+
+
+def is_question(text):
+    t = (text or "").strip().rstrip("\"'”」』)").lower()
+    return t.endswith(("?", "？", "吗", "嗎"))
 
 
 _HALLU = ("subtitles by", "amara.org", "thanks for watching", "cảm ơn các bạn đã theo dõi",
@@ -348,10 +387,10 @@ class SettingsDlg(QDialog):
         lay.addRow("Mô hình Gemini:", self.model)
         self.thr = QSpinBox()
         self.thr.setRange(30, 75)
-        self.thr.setValue(int(round(float(cfg.get("spk_threshold", 0.5)) * 100)))
+        self.thr.setValue(int(round(float(cfg.get("spk_threshold", 0.45)) * 100)))
         self.thr.setToolTip("Thấp hơn: dễ gộp thành cùng 1 người. Cao hơn: dễ tách thành người mới.")
         lay.addRow("Cỡ chữ hội thoại:", self.font)
-        lay.addRow("Độ nhạy tách giọng (30–75, mặc định 50):", self.thr)
+        lay.addRow("Độ nhạy tách giọng (30–75, mặc định 45):", self.thr)
         lay.addRow("", self.tts)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
@@ -510,6 +549,42 @@ class Main(QMainWindow):
         r2.addStretch(1)
         v.addLayout(r2)
 
+        # Hàng 2b: phát bản dịch qua tai nghe Bluetooth / loa
+        r2b = QHBoxLayout()
+        r2b.addWidget(QLabel("Phát bản dịch:"))
+        self.cb_out = QComboBox()
+        for i, t in enumerate(("Tắt – chỉ hiện chữ", "Loa ngoài – mọi người cùng nghe",
+                               "Tai nghe chia đôi – mỗi người đeo 1 bên tai",
+                               "Người Việt đeo tai nghe – người nước ngoài nghe loa",
+                               "Người nước ngoài đeo tai nghe – người Việt nghe loa")):
+            self.cb_out.addItem(t, i)
+        self.cb_out.setCurrentIndex(int(self.cfg.get("out_mode", 0)))
+        self.cb_out.currentIndexChanged.connect(self.save_controls)
+        r2b.addWidget(self.cb_out)
+        r2b.addWidget(QLabel("  🎧 Tai nghe:"))
+        self.cb_hs = QComboBox()
+        r2b.addWidget(self.cb_hs)
+        r2b.addWidget(QLabel("  🔈 Loa:"))
+        self.cb_spkdev = QComboBox()
+        r2b.addWidget(self.cb_spkdev)
+        for cb, key in ((self.cb_hs, "dev_headset"), (self.cb_spkdev, "dev_speaker")):
+            cb.addItem("Mặc định", None)
+            for i, n in list_output_devices():
+                cb.addItem(n, i)
+            cb.setCurrentIndex(max(0, cb.findData(self.cfg.get(key))))
+            cb.setMaximumWidth(230)
+            cb.currentIndexChanged.connect(self.save_controls)
+        self.chk_swap = QCheckBox("Đổi bên tai")
+        self.chk_swap.setToolTip("Mặc định: tai TRÁI = người Việt, tai PHẢI = người nước ngoài")
+        self.chk_swap.setChecked(bool(self.cfg.get("swap_lr")))
+        self.chk_swap.toggled.connect(self.save_controls)
+        r2b.addWidget(self.chk_swap)
+        bbt = QPushButton("Kết nối Bluetooth")
+        bbt.clicked.connect(lambda: os.startfile("ms-settings:bluetooth") if hasattr(os, "startfile") else None)
+        r2b.addWidget(bbt)
+        r2b.addStretch(1)
+        v.addLayout(r2b)
+
         # Hàng 3: trạng thái + mức âm
         r3 = QHBoxLayout()
         self.lbl_status = QLabel("Đang khởi động…")
@@ -623,6 +698,11 @@ class Main(QMainWindow):
     def save_controls(self, *_):
         self.cfg["mode"] = self.cb_mode.currentData()
         self.cfg["lang_a"] = self.cb_lang.currentData()
+        if hasattr(self, "cb_out"):
+            self.cfg["out_mode"] = self.cb_out.currentData()
+            self.cfg["dev_headset"] = self.cb_hs.currentData()
+            self.cfg["dev_speaker"] = self.cb_spkdev.currentData()
+            self.cfg["swap_lr"] = self.chk_swap.isChecked()
         self.cfg["speaker_mode"] = self.cb_spk.currentData()
         if self.listener:
             self.listener.seg.silence_sec = self.eff_silence()
@@ -824,7 +904,9 @@ class Main(QMainWindow):
         self.turns.append(t)
         self.append_turn_html(t)
         self.autosave()
-        if self.cfg.get("tts"):
+        if int(self.cfg.get("out_mode", 0)):
+            self.speak_routed(t)
+        elif self.cfg.get("tts"):
             self.speak(t)
 
     def turn_html(self, t, idx):
@@ -929,8 +1011,9 @@ class Main(QMainWindow):
             self.lbl_status.setText("Cần ít nhất 2 câu nói bằng giọng (chế độ 'Theo giọng nói').")
             return
         d = self.proc.diar
-        d.threshold = float(self.cfg.get("spk_threshold", 0.5))
-        labs = d.recluster([self.turns[i]["emb"] for i in idx], [max(self.turns[i]["dur"], 0.3) for i in idx])
+        d.threshold = float(self.cfg.get("spk_threshold", 0.45))
+        labs = d.recluster([self.turns[i]["emb"] for i in idx], [max(self.turns[i]["dur"], 0.3) for i in idx],
+                           [is_question(self.turns[i]["text"]) for i in idx])
         changed = 0
         for i, l in zip(idx, labs):
             sp = engine.speaker_name(l)
@@ -944,6 +1027,33 @@ class Main(QMainWindow):
     def on_play_status(self, s):
         self.lbl_status.setText(s)
         self.busy = self.player.playing
+
+    def speak_routed(self, t):
+        """Đọc bản dịch tới đúng người nghe: loa / tai nghe / 1 bên tai."""
+        mode = int(self.cfg.get("out_mode", 0))
+        if t["lang"] != "vi":
+            text, lang = t["vi"], "vi"
+        else:
+            text, lang = t.get("other", ""), t.get("other_lang", "en")
+        if not text or text.startswith("("):
+            return
+        for_vi = lang == "vi"
+        hs, spk = self.cfg.get("dev_headset"), self.cfg.get("dev_speaker")
+        pan, dev = 0, None
+        if mode == 1:
+            dev = spk
+        elif mode == 2:
+            dev = hs
+            pan = -1 if (for_vi != bool(self.cfg.get("swap_lr"))) else 1
+        elif mode == 3:
+            dev = hs if for_vi else spk
+        elif mode == 4:
+            dev = spk if for_vi else hs
+        to_speaker = mode == 1 or (mode == 3 and not for_vi) or (mode == 4 and for_vi)
+        who = "người Việt" if for_vi else "người nói " + langs.name(lang)
+        where = "tai trái" if pan < 0 else ("tai phải" if pan > 0 else ("loa" if to_speaker else "tai nghe"))
+        self.player.speak_routed(text, lang, dev, pan, mute=to_speaker,
+                                 label="Đọc bản dịch cho %s (%s)…" % (who, where))
 
     def speak(self, t):
         if t["lang"] != "vi":
@@ -1053,6 +1163,8 @@ class Main(QMainWindow):
         self.sum.clear()
         self.proc.known_a = self.cfg["lang_a"] or None
         self.proc.diar.reset()
+        self.proc.asker = None
+        self.proc.last_question = False
         if hasattr(self, "_session"):
             del self._session
 

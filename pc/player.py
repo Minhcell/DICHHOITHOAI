@@ -144,6 +144,11 @@ class Player:
         self.stop()
         self.q.put((list(turns), start, only_one))
 
+    def speak_routed(self, text, lang, device=None, pan=0, mute=True, label=""):
+        """Đọc bản dịch tới thiết bị chỉ định. pan: 0 cả 2 tai, -1 tai trái, 1 tai phải."""
+        self.q.put(([{"speaker": "", "lang": "__route__", "text": text, "say_lang": lang,
+                      "device": device, "pan": pan, "mute": mute, "label": label}], 0, True))
+
     def speak_text(self, text, lang):
         """Đọc 1 câu (dùng cho chế độ tự đọc bản dịch)."""
         self.q.put(([{"speaker": "", "lang": "__say__", "text": text, "say_lang": lang}], 0, True))
@@ -172,14 +177,15 @@ class Player:
             turns, start, only_one = self.q.get()
             self.stop_flag.clear()
             self.playing = True
-            self.on_mute(True)
+            routed = bool(turns) and turns[0].get("lang") == "__route__"
+            self.on_mute(turns[0].get("mute", True) if routed else True)
             try:
                 end = start + 1 if only_one else len(turns)
                 for i in range(start, end):
                     if self.stop_flag.is_set():
                         break
                     self._play_turn(turns[i], i + 1, len(turns))
-                if only_one and turns and turns[0].get("lang") == "__say__":
+                if only_one and turns and turns[0].get("lang") in ("__say__", "__route__"):
                     pass
                 elif not self.stop_flag.is_set():
                     self.on_status("🔊 Đã phát xong.")
@@ -194,6 +200,14 @@ class Player:
     def _play_turn(self, t, idx, total):
         if t.get("lang") == "__say__":
             self._say(t["text"], t["say_lang"])
+            return
+        if t.get("lang") == "__route__":
+            res = self._tts(t["text"], t["say_lang"])
+            if res is None:
+                self.on_status("⚠ Máy chưa có giọng đọc %s" % langs.name(t["say_lang"]))
+                return
+            self.on_status("🔈 " + t.get("label", "Đọc bản dịch…"))
+            self._play(res[0], res[1], t.get("device"), t.get("pan", 0))
             return
         sp = t["speaker"]
         # 1) câu gốc: giọng nói đã ghi (nếu có), nếu nhập bằng chữ thì đọc bằng giọng máy
@@ -214,14 +228,31 @@ class Player:
             self.on_status("🔊 Câu %d/%d – bản dịch %s" % (idx, total, langs.name(lang)))
             self._say(text, lang)
 
-    def _play(self, audio, sr):
+    def _play(self, audio, sr, device=None, pan=0):
         if self.stop_flag.is_set():
             return
         import sounddevice as sd
-        sd.play(np.asarray(audio, dtype=np.float32), sr)
+        a = np.asarray(audio, dtype=np.float32)
+        if pan:
+            z = np.zeros_like(a)
+            a = np.column_stack([a, z] if pan < 0 else [z, a])
+        try:
+            sd.play(a, sr, device=device)
+        except Exception:
+            sd.play(a, sr)          # thiết bị không hỗ trợ -> phát ra thiết bị mặc định
         sd.wait()
         if not self.stop_flag.is_set():
             self.stop_flag.wait(0.25)
+
+    def _tts(self, text, lang):
+        res = None
+        if self.is_online() and lang in EDGE_VOICE:
+            res = self._edge(text, lang)
+        if res is None and lang == "vi":
+            res = self.vi.generate(text)
+        if res is None:
+            res = self._sapi_wav(text, lang)
+        return res
 
     def _say(self, text, lang):
         if not text or self.stop_flag.is_set():

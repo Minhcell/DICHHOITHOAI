@@ -492,26 +492,57 @@ class Diarizer:
         b = int(np.argmax(s))
         return b if s[b] >= self.threshold else len(self.cent)
 
-    def assign(self, e, dur):
+    def assign(self, e, dur, after_question=False, answering=False):
+        """after_question: câu ngay trước là câu hỏi -> câu này nhiều khả năng là người KHÁC trả lời.
+        answering: đang trong lượt nhiều người cùng trả lời 1 câu hỏi (B, C, D… lần lượt)."""
+        T = self.threshold
         if self.cent:
             s = self._sims(e)
             order = np.argsort(-s)
             b = int(order[0])
-            # cùng mức giống nhau thì ưu tiên đổi lượt (hội thoại thường luân phiên)
-            if len(self.cent) > 1 and b == self.prev and s[b] - s[order[1]] < 0.03 and s[order[1]] >= self.threshold:
-                b = int(order[1])
-            if s[b] >= self.threshold or dur < self.MIN_NEW:
-                self.cent[b] = self.cent[b] + e * dur
-                self.prev = b
-                return b
+            second = int(order[1]) if len(self.cent) > 1 else None
+            # giống nhau ngang ngửa -> ưu tiên đổi lượt (hội thoại thường luân phiên)
+            if second is not None and b == self.prev and s[b] - s[second] < 0.03 and s[second] >= T:
+                b = second
+            # vừa có câu hỏi: người trả lời thường là người khác (B, C, D… lần lượt trả lời)
+            if after_question and b == self.prev and s[b] < T + 0.12:
+                if second is not None and s[second] >= T - 0.05:
+                    b = second
+                elif dur >= 0.6:
+                    b = -1
+            if b >= 0:
+                # câu ngắn: giọng kém tin cậy -> chỉ tạo người mới khi khác hẳn
+                # (chỉ tách người mới cho câu ngắn khi đó là câu trả lời ngay sau câu hỏi)
+                if dur >= self.MIN_NEW:
+                    ok = s[b] >= T
+                else:
+                    if after_question:
+                        ok = s[b] >= T - 0.12
+                    elif answering:
+                        ok = s[b] >= T - 0.2
+                    else:
+                        ok = True
+                if ok:
+                    self.cent[b] = self.cent[b] + e * dur
+                    self.prev = b
+                    return b
         self.cent.append(e * dur)
         self.prev = len(self.cent) - 1
         return self.prev
 
-    def recluster(self, embs, durs):
+    def recluster(self, embs, durs, questions=None):
         """Xác định lại toàn bộ hội thoại (gom nhóm lại từ đầu) -> danh sách chỉ số người nói."""
         self.reset()
-        labs = [self.assign(e, d) for e, d in zip(embs, durs)]
+        questions = questions or [False] * len(embs)
+        labs = []
+        asker = None
+        for i, (e, d) in enumerate(zip(embs, durs)):
+            l = self.assign(e, d, i > 0 and questions[i - 1], asker is not None)
+            if asker is not None and l == asker:
+                asker = None
+            if questions[i]:
+                asker = l
+            labs.append(l)
         # tinh chỉnh: gán lại mỗi câu về nhóm gần nhất, lặp vài lần
         for _ in range(3):
             C = []
