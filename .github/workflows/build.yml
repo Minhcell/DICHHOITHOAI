@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  SHERPA_VER: v2.0.3
+  SHERPA_VER: v1.13.8
   PYTHONIOENCODING: utf-8
   PYTHONUTF8: "1"
 
@@ -72,6 +72,19 @@ jobs:
             rm -rf sv.tar.bz2 sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17
           fi
           ls -la models/sensevoice
+
+      - name: Download giọng đọc tiếng Việt (Piper vi_VN)
+        run: |
+          if [ ! -f models/tts-vi/model.onnx ]; then
+            curl -sSL -o vv.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-vi_VN-vais1000-medium.tar.bz2
+            tar xjf vv.tar.bz2
+            mkdir -p models/tts-vi
+            mv vits-piper-vi_VN-vais1000-medium/vi_VN-vais1000-medium.onnx models/tts-vi/model.onnx
+            mv vits-piper-vi_VN-vais1000-medium/tokens.txt models/tts-vi/
+            mv vits-piper-vi_VN-vais1000-medium/espeak-ng-data models/tts-vi/
+            rm -rf vv.tar.bz2 vits-piper-vi_VN-vais1000-medium
+          fi
+          ls models/tts-vi
 
       - name: Install deps
         run: |
@@ -185,6 +198,16 @@ jobs:
           get small chinhxac
           ls -laR main/jniLibs nhanh chinhxac main/assets
 
+      - name: Gói giọng đọc tiếng Việt để tải trong app
+        run: |
+          mkdir -p out vv && cd vv
+          curl -sSL -o vv.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-vi_VN-vais1000-medium.tar.bz2
+          tar xjf vv.tar.bz2
+          cd vits-piper-vi_VN-vais1000-medium
+          mv vi_VN-vais1000-medium.onnx model.onnx
+          zip -qr ../../out/GiongDocTiengViet.zip model.onnx tokens.txt espeak-ng-data
+          cd ../.. && rm -rf vv && ls -la out
+
       - name: Build APK
         run: |
           cd android
@@ -197,7 +220,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: apk
-          path: out/*.apk
+          path: |
+            out/*.apk
+            out/GiongDocTiengViet.zip
           compression-level: 0
 
   release:
@@ -224,3 +249,4 @@ jobs:
             - `DichHoiThoai_PC.zip`: bản Windows, giải nén chạy `DichHoiThoai.exe` (đã kèm mô hình AI, chạy offline được).
             - `DichHoiThoai_Android_Nhanh.apk`: điện thoại cấu hình vừa (nhận dạng nhanh).
             - `DichHoiThoai_Android_ChinhXac.apk`: điện thoại mạnh (nhận dạng chính xác hơn, nhất là tiếng Việt).
+            - `GiongDocTiengViet.zip`: giọng đọc tiếng Việt chuẩn – app tự tải khi bấm "Tải giọng đọc tiếng Việt".

@@ -141,15 +141,23 @@ class SpeechEngine(private val assets: AssetManager) {
                 currentLang = lang
             } catch (e: Throwable) { /* giữ cấu hình cũ */ }
         }
+        // Whisper (sherpa) giới hạn ~6 token/giây âm thanh -> câu nói nhanh bị cắt cụt chữ cuối.
+        // Thêm khoảng lặng phía sau để nới giới hạn, tránh dịch thiếu từ.
+        val padLen = minOf((samples.size * 0.6).toInt(), SR * 29 - samples.size).coerceAtLeast(0)
+        val input = if (padLen > 0) samples.copyOf(samples.size + padLen) else samples
         val st = rec.createStream()
-        st.acceptWaveform(samples, SR)
+        st.acceptWaveform(input, SR)
         rec.decode(st)
         val r = rec.getResult(st)
         st.release()
         var code = r.lang.replace("<|", "").replace("|>", "").trim()
         if (code.isEmpty()) code = if (lang.isNotEmpty()) lang else "en"
-        return r.text.trim() to code
+        return cleanRepeats(r.text.trim()) to code
     }
+
+    /** Bỏ đoạn lặp vô nghĩa (vd "12/12/12/12…") mà Whisper đôi khi sinh ra ở cuối câu. */
+    private fun cleanRepeats(t: String): String =
+        t.replace(Regex("(.{1,15}?)\\1{3,}"), "$1").trim()
 
     @SuppressLint("MissingPermission")
     fun start(onSegment: (FloatArray, Long, Int) -> Unit, onError: (String) -> Unit) {

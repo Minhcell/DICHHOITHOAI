@@ -52,6 +52,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var engine: SpeechEngine
     private lateinit var tr: Translator
+    private lateinit var viTts: ViTts
     private lateinit var prefs: SharedPreferences
     private val exec = Executors.newSingleThreadExecutor()
     private val bg = Executors.newSingleThreadExecutor()
@@ -102,6 +103,7 @@ class MainActivity : AppCompatActivity() {
         engine = SpeechEngine(assets)
         engine.silenceSec = prefs.getFloat("silence", 0.8f)
         tr = Translator(this)
+        viTts = ViTts(this)
         Langs.loadS2T(assets)
         title = "Dịch Hội Thoại AI"
         setContentView(buildUi())
@@ -645,6 +647,10 @@ class MainActivity : AppCompatActivity() {
     /** Đọc 1 câu bằng giọng máy và chờ đọc xong. */
     private fun sayBlocking(text: String, lang: String) {
         if (text.isBlank() || stopReq) return
+        if (lang == "vi") {   // giọng đọc tiếng Việt chuẩn đã tải về
+            val pcm = viTts.generate(text)
+            if (pcm != null) { playPcm(pcm, viTts.sampleRate); return }
+        }
         ensurePlayTts()
         val e = playTts ?: return
         if (!playTtsReady) return
@@ -664,9 +670,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Phát giọng nói gốc đã ghi (PCM float 16 kHz). */
-    private fun playPcm(a: FloatArray) {
+    private fun playPcm(a: FloatArray, sr: Int = SpeechEngine.SR) {
         if (stopReq || a.isEmpty()) return
-        val sr = SpeechEngine.SR
         val pcm = ShortArray(a.size) { (a[it].coerceIn(-1f, 1f) * 32767).toInt().toShort() }
         val minBuf = android.media.AudioTrack.getMinBufferSize(sr, android.media.AudioFormat.CHANNEL_OUT_MONO,
             android.media.AudioFormat.ENCODING_PCM_16BIT)
@@ -693,6 +698,15 @@ class MainActivity : AppCompatActivity() {
     /** Nghe lại: câu gốc (giọng đã ghi, hoặc đọc chữ nếu nhập văn bản) rồi đến bản dịch. */
     private fun playTurns(start: Int, onlyOne: Boolean) {
         if (turns.isEmpty()) { toast("Chưa có hội thoại để nghe lại."); return }
+        if (!viTts.installed() && !prefs.getBoolean("vi_voice_asked", false)) {
+            prefs.edit().putBoolean("vi_voice_asked", true).apply()
+            AlertDialog.Builder(this).setTitle("Giọng đọc tiếng Việt chuẩn")
+                .setMessage("Tải giọng đọc tiếng Việt chuẩn (khoảng 60 MB, tải 1 lần, sau đó đọc offline) để nghe lại phát âm chuẩn hơn giọng của điện thoại?")
+                .setPositiveButton("Tải ngay") { _, _ -> downloadViVoice { playTurns(start, onlyOne) } }
+                .setNegativeButton("Dùng giọng điện thoại") { _, _ -> playTurns(start, onlyOne) }
+                .show()
+            return
+        }
         stopPlay()
         val list = ArrayList(turns)
         playExec.execute {
@@ -734,9 +748,32 @@ class MainActivity : AppCompatActivity() {
         ttsLatches.clear()
     }
 
+    private fun downloadViVoice(after: (() -> Unit)? = null) {
+        if (!tr.internetOk()) { toast("Cần kết nối mạng để tải giọng đọc tiếng Việt"); return }
+        toast("Đang tải giọng đọc tiếng Việt…")
+        bg.execute {
+            setBusy("⬇ Đang tải giọng đọc tiếng Việt… 0%")
+            val ok = viTts.download { p -> setBusy("⬇ Đang tải giọng đọc tiếng Việt… $p%") }
+            setBusy(null)
+            ui.post {
+                toast(if (ok) "Đã tải xong giọng đọc tiếng Việt chuẩn" else "Tải giọng đọc thất bại, thử lại sau")
+                if (ok) after?.invoke()
+            }
+        }
+    }
+
     private fun speak(t: Turn) {
         val text = if (t.lang != "vi") t.vi else t.other
         val lang = if (t.lang != "vi") "vi" else t.otherLang
+        if (lang == "vi" && viTts.installed()) {
+            playExec.execute {
+                engine.muted = true
+                stopReq = false
+                try { viTts.generate(text)?.let { playPcm(it, viTts.sampleRate) } } catch (_: Throwable) {}
+                ui.postDelayed({ engine.muted = false }, 300)
+            }
+            return
+        }
         val go = {
             tts?.let { e ->
                 e.language = Locale.forLanguageTag(lang)
@@ -853,6 +890,7 @@ class MainActivity : AppCompatActivity() {
         menu.add(0, 4, 3, "Cài đặt")
         menu.add(0, 5, 4, "Xóa hội thoại")
         menu.add(0, 6, 5, "Hướng dẫn")
+        menu.add(0, 7, 3, "Tải giọng đọc tiếng Việt chuẩn")
         return true
     }
 
@@ -868,6 +906,13 @@ class MainActivity : AppCompatActivity() {
                     knownA = fixedA().ifEmpty { null }
                 }.setNegativeButton("Hủy", null).show()
             6 -> AlertDialog.Builder(this).setTitle("Hướng dẫn").setMessage(HELP).setPositiveButton("OK", null).show()
+            7 -> if (viTts.installed()) {
+                AlertDialog.Builder(this).setTitle("Giọng đọc tiếng Việt")
+                    .setMessage("Đã có giọng đọc tiếng Việt chuẩn trên máy (đọc offline).")
+                    .setPositiveButton("Tải lại") { _, _ -> downloadViVoice() }
+                    .setNeutralButton("Xóa") { _, _ -> viTts.delete(); toast("Đã xóa giọng đọc") }
+                    .setNegativeButton("Đóng", null).show()
+            } else downloadViVoice()
             else -> return super.onOptionsItemSelected(item)
         }
         return true
@@ -947,7 +992,8 @@ class MainActivity : AppCompatActivity() {
             "Duy Ngô Nhĩ và H'Mông chưa có mô hình nhận giọng nói – gõ chữ để dịch.\n" +
             "Tiếng Trung: tự phân biệt Phổ thông và Quảng Đông; chọn sẵn phồn thể / Mân Nam / Triều Châu / Hakka ở mục 'Người A nói' để hiển thị và dịch đúng kiểu chữ.\n" +
             "6. Bấm 📝 TÓM TẮT để tổng hợp nội dung hai người. Có khóa Gemini (miễn phí) thì tóm tắt bằng AI khi online.\n" +
-            "7. Bấm 🔊 NGHE LẠI để nghe lại cả hội thoại (giọng nói gốc + đọc bản dịch), hoặc bấm '🔊 Nghe lại câu này' dưới từng câu. Câu nhập bằng chữ sẽ được đọc bằng giọng máy.\n" +
+            "7. ⋮ → Tải giọng đọc tiếng Việt chuẩn (1 lần, ~60 MB) để nghe lại phát âm tiếng Việt chuẩn, đọc offline.\n" +
+            "Bấm 🔊 NGHE LẠI để nghe lại cả hội thoại (giọng nói gốc + đọc bản dịch), hoặc bấm '🔊 Nghe lại câu này' dưới từng câu. Câu nhập bằng chữ sẽ được đọc bằng giọng máy.\n" +
             "8. Lịch sử tự lưu; ⋮ → Lưu vào Download để lấy file TXT."
     }
 }

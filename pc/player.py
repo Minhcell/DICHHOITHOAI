@@ -45,6 +45,77 @@ SAPI_KEYS = {
 }
 
 
+VOICE_URL = "https://github.com/Minhcell/DICHHOITHOAI/releases/latest/download/GiongDocTiengViet.zip"
+
+
+def voice_dir():
+    import engine
+    return os.path.join(engine.models_dir(), "tts-vi")
+
+
+def voice_installed():
+    d = voice_dir()
+    return all(os.path.exists(os.path.join(d, x)) for x in ("model.onnx", "tokens.txt", "espeak-ng-data"))
+
+
+def download_voice(progress=None):
+    """Tải giọng đọc tiếng Việt chuẩn (Piper vi_VN) về models/tts-vi."""
+    import urllib.request
+    import zipfile
+    import shutil
+    d = voice_dir()
+    tmp = d + ".zip"
+    os.makedirs(os.path.dirname(d), exist_ok=True)
+    req = urllib.request.Request(VOICE_URL, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as r, open(tmp, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            b = r.read(256 * 1024)
+            if not b:
+                break
+            f.write(b)
+            done += len(b)
+            if progress and total:
+                progress(int(done * 100 / total))
+    out = d + ".tmp"
+    shutil.rmtree(out, ignore_errors=True)
+    with zipfile.ZipFile(tmp) as z:
+        z.extractall(out)
+    shutil.rmtree(d, ignore_errors=True)
+    os.replace(out, d)
+    os.remove(tmp)
+    return voice_installed()
+
+
+class ViVoice:
+    """Giọng đọc tiếng Việt chuẩn chạy offline (sherpa-onnx + Piper vi_VN)."""
+
+    def __init__(self):
+        self.tts = None
+
+    def reset(self):
+        self.tts = None
+
+    def generate(self, text):
+        if not voice_installed():
+            return None
+        try:
+            if self.tts is None:
+                import sherpa_onnx
+                d = voice_dir()
+                cfg = sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(
+                    vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                        model=os.path.join(d, "model.onnx"), tokens=os.path.join(d, "tokens.txt"),
+                        data_dir=os.path.join(d, "espeak-ng-data")),
+                    num_threads=max(1, min(4, os.cpu_count() or 2))))
+                self.tts = sherpa_onnx.OfflineTts(cfg)
+            a = self.tts.generate(text, sid=0, speed=1.0)
+            return (np.asarray(a.samples, dtype=np.float32), a.sample_rate) if len(a.samples) else None
+        except Exception:
+            return None
+
+
 def _sapi_key(lang):
     if lang in ("zh-sc", "zh-db", "wuu"):
         return "zh"
@@ -65,12 +136,17 @@ class Player:
         self.playing = False
         self._sapi = None
         self._voices = None
+        self.vi = ViVoice()
         threading.Thread(target=self._loop, daemon=True).start()
 
     # ------------------------------------------------------------ API
     def play_turns(self, turns, start=0, only_one=False):
         self.stop()
         self.q.put((list(turns), start, only_one))
+
+    def speak_text(self, text, lang):
+        """Đọc 1 câu (dùng cho chế độ tự đọc bản dịch)."""
+        self.q.put(([{"speaker": "", "lang": "__say__", "text": text, "say_lang": lang}], 0, True))
 
     def stop(self):
         self.stop_flag.set()
@@ -103,7 +179,9 @@ class Player:
                     if self.stop_flag.is_set():
                         break
                     self._play_turn(turns[i], i + 1, len(turns))
-                if not self.stop_flag.is_set():
+                if only_one and turns and turns[0].get("lang") == "__say__":
+                    pass
+                elif not self.stop_flag.is_set():
                     self.on_status("🔊 Đã phát xong.")
                 else:
                     self.on_status("⏹ Đã dừng phát.")
@@ -114,6 +192,9 @@ class Player:
                 self.on_mute(False)
 
     def _play_turn(self, t, idx, total):
+        if t.get("lang") == "__say__":
+            self._say(t["text"], t["say_lang"])
+            return
         sp = t["speaker"]
         # 1) câu gốc: giọng nói đã ghi (nếu có), nếu nhập bằng chữ thì đọc bằng giọng máy
         self.on_status("🔊 Câu %d/%d – Người %s (%s): câu gốc" % (idx, total, sp, langs.name(t["lang"])))
@@ -148,6 +229,8 @@ class Player:
         res = None
         if self.is_online() and lang in EDGE_VOICE:
             res = self._edge(text, lang)
+        if res is None and lang == "vi":
+            res = self.vi.generate(text)       # giọng tiếng Việt chuẩn offline
         if res is None:
             res = self._sapi_wav(text, lang)
         if res is None and lang in EDGE_VOICE and not self.is_online():

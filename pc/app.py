@@ -80,6 +80,7 @@ class Bus(QObject):
     early = Signal(int, str)
     live = Signal(int, str)
     play_status = Signal(str)
+    voice_done = Signal()
 
 
 # ------------------------------------------------------------------ Bộ xử lý
@@ -355,6 +356,7 @@ class Main(QMainWindow):
         self.bus.early.connect(self.on_early)
         self.bus.live.connect(self.on_live)
         self.bus.play_status.connect(self.on_play_status)
+        self.bus.voice_done.connect(self.on_voice_done)
         self.player = player.Player(lambda: self.proc.use_online(), self.bus.play_status.emit, self._mute)
         self.early_lang = {}
         self.early_last = {}
@@ -541,8 +543,13 @@ class Main(QMainWindow):
         bstop = QPushButton("⏹ Dừng phát")
         bstop.setMinimumHeight(34)
         bstop.clicked.connect(self.player_stop)
+        self.btn_voice = QPushButton()
+        self.btn_voice.setMinimumHeight(34)
+        self.btn_voice.clicked.connect(self.download_voice)
+        self.update_voice_btn()
         rp.addWidget(self.btn_play, 1)
         rp.addWidget(bstop)
+        rp.addWidget(self.btn_voice)
         rv.addLayout(rp)
         for text, fn in (("📝 Tóm tắt", self.do_summary), ("💾 Xuất Word", self.export_word),
                          ("📄 Xuất TXT", self.export_txt), ("🗑 Xóa hội thoại", self.clear)):
@@ -841,29 +848,48 @@ class Main(QMainWindow):
             if 0 <= i < len(self.turns):
                 self.player.play_turns(self.turns, i, only_one=True)
 
+    def update_voice_btn(self):
+        if player.voice_installed():
+            self.btn_voice.setText("✅ Giọng tiếng Việt chuẩn")
+            self.btn_voice.setToolTip("Đã có giọng đọc tiếng Việt chuẩn (offline). Bấm để tải lại.")
+        else:
+            self.btn_voice.setText("⬇ Tải giọng đọc tiếng Việt")
+            self.btn_voice.setToolTip("Tải giọng đọc tiếng Việt chuẩn (~60 MB, 1 lần) để nghe lại phát âm chuẩn, đọc offline.")
+
+    def download_voice(self):
+        if player.voice_installed() and QMessageBox.question(
+                self, APP_NAME, "Đã có giọng đọc tiếng Việt chuẩn. Tải lại?") != QMessageBox.Yes:
+            return
+        if not engine.internet_ok():
+            QMessageBox.information(self, APP_NAME, "Cần kết nối mạng để tải giọng đọc tiếng Việt.\n"
+                                    "(Bản PC đã kèm sẵn giọng đọc trong thư mục models/tts-vi.)")
+            return
+        self.btn_voice.setEnabled(False)
+
+        def run():
+            try:
+                ok = player.download_voice(lambda p: self.bus.play_status.emit("⬇ Đang tải giọng đọc tiếng Việt… %d%%" % p))
+                self.player.vi.reset()
+                self.bus.play_status.emit("✅ Đã tải xong giọng đọc tiếng Việt chuẩn." if ok else "⚠ Tải giọng đọc thất bại.")
+            except Exception as e:
+                self.bus.play_status.emit("⚠ Tải giọng đọc thất bại: %s" % e)
+            finally:
+                self.bus.voice_done.emit()
+        threading.Thread(target=run, daemon=True).start()
+
+    def on_voice_done(self):
+        self.btn_voice.setEnabled(True)
+        self.update_voice_btn()
+
     def on_play_status(self, s):
         self.lbl_status.setText(s)
         self.busy = self.player.playing
 
     def speak(self, t):
-        text = t["vi"] if t["lang"] != "vi" else t["other"]
-
-        def run():
-            try:
-                import pyttsx3
-                if self.tts_engine is None:
-                    self.tts_engine = pyttsx3.init()
-                if self.listener:
-                    self.listener.muted = True
-                self.tts_engine.say(text)
-                self.tts_engine.runAndWait()
-            except Exception:
-                pass
-            finally:
-                if self.listener:
-                    time.sleep(0.3)
-                    self.listener.muted = False
-        threading.Thread(target=run, daemon=True).start()
+        if t["lang"] != "vi":
+            self.player.speak_text(t["vi"], "vi")
+        elif t.get("other"):
+            self.player.speak_text(t["other"], t.get("other_lang", "en"))
 
     # ---------------------------------------------------------- tóm tắt / xuất
     def do_summary(self):
@@ -991,7 +1017,9 @@ def selftest():
         out.append("s2t " + langs.s2t("广东话"))
         engine.SileroVAD(os.path.join(md, "silero_vad.onnx"))
         out.append("vad OK")
-        import sounddevice, docx, edge_tts, player  # noqa
+        import sounddevice, docx, edge_tts  # noqa
+        v = player.ViVoice().generate("Xin chào, đây là giọng đọc tiếng Việt chuẩn.")
+        out.append("vi-voice OK %.1fs" % (len(v[0]) / v[1]) if v else "vi-voice MISSING")
         out.append("PASS")
     except Exception:
         out.append("FAIL\n" + traceback.format_exc())
