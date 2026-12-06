@@ -84,6 +84,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var scroll: ScrollView
     private lateinit var btnMic: Button
     private lateinit var edInput: EditText
+    private lateinit var liveBox: TextView
 
     private val modeKeys = listOf("auto", "online", "offline")
     private val modeNames = listOf("Tự động (có mạng → online)", "Online", "Offline")
@@ -223,6 +224,24 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(chat)
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
+        liveBox = TextView(this).apply {
+            textSize = prefs.getInt("font", 16).toFloat()
+            setTextColor(Color.parseColor("#3e2723"))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundBg("#fff8e1", 10, "#ffb300")
+            visibility = View.GONE
+        }
+        root.addView(liveBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val cbLive = CheckBox(this).apply {
+            text = "⚡ Dịch liên tục khi đang nói"
+            isChecked = prefs.getBoolean("live", true)
+            setOnCheckedChangeListener { _, c ->
+                prefs.edit().putBoolean("live", c).apply()
+                if (!c) liveBox.visibility = View.GONE
+            }
+        }
+        root.addView(cbLive)
+
         edInput = EditText(this).apply {
             hint = "Gõ câu cần dịch…"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
@@ -291,23 +310,79 @@ class MainActivity : AppCompatActivity() {
     private val earlyStage = HashMap<Int, Int>()
     @Volatile private var earlyRunning = false
 
+    private val earlyLang = java.util.concurrent.ConcurrentHashMap<Int, String>()
+    private val earlyLast = HashMap<Int, Float>()
+    private val finalUids = java.util.Collections.synchronizedSet(HashSet<Int>())
+    private var liveUid = -1
+
+    /** Nhận biết ngôn ngữ sớm (1 giây, 2,2 giây đầu) + DỊCH LIÊN TỤC khi đang nói (~1,5 giây/lần).
+     *  Khi người nói dứt câu, bản dịch đầy đủ sẽ được chốt vào hội thoại. */
     private fun earlyCheck() {
         if (earlyRunning || !ready) return
         val uid = engine.uttId
-        val part = engine.partialAudio() ?: return
+        var part = engine.partialAudio() ?: return
         val dur = part.size / SpeechEngine.SR.toFloat()
         val stage = earlyStage[uid] ?: 0
-        if (!((stage == 0 && dur >= 1.0f) || (stage == 1 && dur >= 2.2f))) return
+        val live = prefs.getBoolean("live", true)
+        val detect = when {
+            stage == 0 && dur >= 1.0f -> true
+            stage == 1 && dur >= 2.2f -> true
+            stage >= 2 && live && dur >= (earlyLast[uid] ?: 0f) + 1.5f -> false
+            else -> return
+        }
         earlyStage[uid] = stage + 1
+        earlyLast[uid] = dur
+        val cut = part.size > SpeechEngine.SR * 12
+        if (cut) part = part.copyOfRange(part.size - SpeechEngine.SR * 12, part.size)
         earlyRunning = true
+        val audio = part
         earlyExec.execute {
             try {
-                val (lang, _) = recognize(part, true)
-                earlyText[uid] = "Người ${guessSpeaker(lang)} · ${Langs.name(lang)}"
-                if (earlyText.size > 50) { earlyText.clear() }
+                var text = ""
+                val lang: String
+                if (detect) {
+                    val r = recognize(audio, !live)
+                    lang = r.first; text = r.second
+                    earlyLang[uid] = lang
+                    earlyText[uid] = "Người ${guessSpeaker(lang)} · ${Langs.name(lang)}"
+                    if (earlyText.size > 50) earlyText.clear()
+                } else {
+                    lang = earlyLang[uid] ?: "en"
+                }
+                if (live) {
+                    if (text.isBlank()) text = decodeAs(audio, lang)
+                    text = text.trim()
+                    if (text.isNotEmpty() && uid !in finalUids) {
+                        val online = useOnline()
+                        val sp = guessSpeaker(lang)
+                        val pre = if (cut) "… " else ""
+                        val body = if (lang != "vi") {
+                            val vi = tr.translate(text, lang, "vi", online).first
+                            "$pre$text\n🇻🇳 $pre$vi"
+                        } else {
+                            val tg = fixedA().ifEmpty { knownA ?: "en" }
+                            val o = tr.translate(text, "vi", tg, online).first
+                            "$pre$text\n→ ${Langs.name(tg)}: $pre$o"
+                        }
+                        ui.post {
+                            if (uid !in finalUids && prefs.getBoolean("live", true)) {
+                                liveUid = uid
+                                liveBox.text = "🔴 Đang dịch liên tục – Người $sp (${Langs.name(lang)})\n$body"
+                                liveBox.visibility = View.VISIBLE
+                            }
+                        }
+                    }
+                }
             } catch (_: Throwable) {
             } finally { earlyRunning = false }
         }
+    }
+
+    /** Nhận dạng nhanh với ngôn ngữ đã biết. */
+    private fun decodeAs(samples: FloatArray, lang: String): String {
+        val t = if (Langs.isChinese(lang) && engine.hasZh) engine.recognizeZh(samples).first
+                else engine.recognize(samples, Langs.base(lang)).first
+        return if (lang in Langs.TRAD) Langs.s2t(t) else t
     }
 
     private fun guessSpeaker(lang: String): String = when (spkMode()) {
@@ -368,7 +443,7 @@ class MainActivity : AppCompatActivity() {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
             return
         }
-        engine.start({ samples, t -> onSegment(samples, t) }, { err ->
+        engine.start({ samples, t, id -> onSegment(samples, t, id) }, { err ->
             ui.post { toast("Lỗi micro: $err"); btnMic.text = "🎙  BẮT ĐẦU NGHE"; btnMic.background = roundBg("#1e88e5", 24) }
         })
         btnMic.text = "⏹  DỪNG NGHE"
@@ -390,10 +465,10 @@ class MainActivity : AppCompatActivity() {
     private val hallu = listOf("subtitles by", "amara.org", "thanks for watching", "cảm ơn các bạn đã theo dõi",
         "hãy subscribe", "đăng ký kênh", "ghiền mì gõ", "字幕")
 
-    private fun onSegment(samples: FloatArray, t: Long) {
+    private fun onSegment(samples: FloatArray, t: Long, uid: Int) {
         pending.incrementAndGet()
         exec.execute {
-            try { handleAudio(samples, t) } catch (e: Throwable) {
+            try { handleAudio(samples, t, uid) } catch (e: Throwable) {
                 ui.post { toast("Lỗi xử lý: ${e.message}") }
             } finally {
                 if (pending.decrementAndGet() == 0) setBusy(null)
@@ -401,7 +476,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun handleAudio(samples: FloatArray, tEnd: Long) {
+    private fun handleAudio(samples: FloatArray, tEnd: Long, uid: Int = -1) {
         val dur = samples.size / SpeechEngine.SR.toFloat()
         setBusy(String.format(Locale.US, "Đang nhận dạng câu nói (%.1f giây)…", dur))
         val (lang, text) = recognize(samples, false)
@@ -409,7 +484,7 @@ class MainActivity : AppCompatActivity() {
         val low = text.lowercase()
         if (low.length < 80 && hallu.any { low.contains(it) }) return
         val sp = pickSpeaker(lang)
-        finishTurn(sp, lang, text, tEnd - (dur * 1000).toLong(), useOnline())
+        finishTurn(sp, lang, text, tEnd - (dur * 1000).toLong(), useOnline(), uid)
     }
 
     private fun pickSpeaker(lang: String): String {
@@ -422,7 +497,7 @@ class MainActivity : AppCompatActivity() {
         return sp
     }
 
-    private fun finishTurn(sp: String, lang: String, text: String, t: Long, online: Boolean) {
+    private fun finishTurn(sp: String, lang: String, text: String, t: Long, online: Boolean, uid: Int = -1) {
         val fixed = fixedA()
         setBusy("Người $sp (${Langs.name(lang)}) – đang dịch…")
         val turn = if (lang != "vi") {
@@ -435,6 +510,10 @@ class MainActivity : AppCompatActivity() {
             Turn(sp, lang, text, text, o, target, t, on)
         }
         ui.post {
+            if (uid >= 0) {
+                finalUids.add(uid)
+                if (liveUid == uid || !engine.speechDetected()) { liveBox.visibility = View.GONE; liveUid = -1 }
+            }
             turns.add(turn)
             addBubble(turn, turns.size)
             autosave()
@@ -711,7 +790,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val HELP = "1. Bấm 🎙 BẮT ĐẦU NGHE, đặt điện thoại giữa hai người.\n" +
-            "2. Mỗi người nói xong một câu và dừng lại (mặc định 0,8 giây) thì app mới dịch trọn câu – không cắt giữa chừng.\n" +
+            "2. Đang nói đã dịch liên tục (khung vàng, cập nhật ~1,5 giây/lần). Khi người nói dừng (mặc định 0,8 giây) hoặc ngắt hơi sau câu dài, bản dịch đầy đủ được chốt vào hội thoại – không thiếu từ.\n" +
             "3. 'Tự nhận theo ngôn ngữ': ai nói tiếng Việt là Người B, nói tiếng nước ngoài là Người A. " +
             "Câu của A được dịch sang tiếng Việt; câu của B được dịch sang ngôn ngữ của A.\n" +
             "4. Chọn sẵn 'Người A nói' nếu biết trước ngôn ngữ để nhận biết chính xác hơn.\n" +

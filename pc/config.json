@@ -1,0 +1,12 @@
+{
+  "mode": "auto",
+  "lang_a": "",
+  "speaker_mode": "lang",
+  "silence": 0.8,
+  "device": null,
+  "gemini_key": "",
+  "gemini_model": "gemini-flash-latest",
+  "tts": false,
+  "font": 12,
+  "live": true
+}

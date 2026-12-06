@@ -36,6 +36,7 @@ DEFAULT_CFG = {
     "gemini_model": "gemini-flash-latest",
     "tts": False,
     "font": 12,
+    "live": True,              # dịch liên tục khi đang nói
 }
 
 
@@ -76,6 +77,7 @@ class Bus(QObject):
     summary = Signal(str)
     error = Signal(str)
     early = Signal(int, str)
+    live = Signal(int, str)
 
 
 # ------------------------------------------------------------------ Bộ xử lý
@@ -178,7 +180,7 @@ class Processor(threading.Thread):
         self.last_speaker = sp
         return sp
 
-    def finish_turn(self, sp, lang, text, t, online, dur=0.0):
+    def finish_turn(self, sp, lang, text, t, online, dur=0.0, uid=None):
         fixed = self.app.cfg["lang_a"] or None
         if lang != "vi":
             self.known_a = lang
@@ -190,7 +192,7 @@ class Processor(threading.Thread):
             self.app.bus.status.emit("Đang dịch sang %s…" % langs.name(other_lang))
             other, on = self.translate(text, "vi", other_lang, online)
         turn = dict(speaker=sp, lang=lang, text=text, vi=vi, other=other,
-                    other_lang=other_lang, time=t, online=on, dur=dur)
+                    other_lang=other_lang, time=t, online=on, dur=dur, uid=uid)
         self.app.bus.turn.emit(turn)
 
     def recognize(self, audio, uid=None, early=False):
@@ -226,6 +228,26 @@ class Processor(threading.Thread):
             lang = "vi"
         return lang, text, probs
 
+    def transcribe_as(self, audio, lang, fast=True):
+        """Nhận dạng nhanh với ngôn ngữ đã biết (dùng cho dịch liên tục)."""
+        if lang in langs.CHINESE:
+            if self.zh is not None:
+                text, _ = self.zh.transcribe(audio)
+            else:
+                text = self.rec.transcribe(audio, "zh", fast=fast)
+        else:
+            text = self.rec.transcribe(audio, lang, fast=fast)
+        return langs.s2t(text) if lang in langs.TRAD else text
+
+    def live_translate(self, lang, text):
+        online = self.use_online()
+        if lang != "vi":
+            vi, _ = self.translate(text, lang, "vi", online)
+            return vi, "", ""
+        tgt = self.app.cfg["lang_a"] or self.known_a or "en"
+        other, _ = self.translate(text, "vi", tgt, online)
+        return text, other, tgt
+
     def handle_audio(self, audio, t, uid=None):
         if self.rec is None:
             self.app.bus.error.emit("Chưa có mô hình nhận dạng giọng nói (models/whisper).")
@@ -241,7 +263,7 @@ class Processor(threading.Thread):
         online = self.use_online()
         sp = self.pick_speaker(lang)
         self.app.bus.status.emit("Người %s (%s) – đang dịch…" % (sp, langs.name(lang)))
-        self.finish_turn(sp, lang, text, t0, online, dur)
+        self.finish_turn(sp, lang, text, t0, online, dur, uid)
 
     def guess_speaker(self, lang):
         sm = self.app.cfg["speaker_mode"]
@@ -324,6 +346,11 @@ class Main(QMainWindow):
         self.bus.summary.connect(self.on_summary)
         self.bus.error.connect(self.on_error)
         self.bus.early.connect(self.on_early)
+        self.bus.live.connect(self.on_live)
+        self.early_lang = {}
+        self.early_last = {}
+        self.final_uids = set()
+        self.live_uid = None
         self.early_stage = {}
         self.early_text = {}
         self.early_running = False
@@ -417,6 +444,11 @@ class Main(QMainWindow):
         r2.addWidget(self.sl)
         r2.addWidget(self.sl_lbl)
 
+        self.chk_live = QCheckBox("⚡ Dịch liên tục khi đang nói")
+        self.chk_live.setChecked(bool(self.cfg.get("live", True)))
+        self.chk_live.toggled.connect(self.save_controls)
+        r2.addWidget(self.chk_live)
+
         r2.addWidget(QLabel("  Micro:"))
         self.cb_dev = QComboBox()
         self.cb_dev.addItem("Mặc định", None)
@@ -455,6 +487,13 @@ class Main(QMainWindow):
         self.chat = QTextBrowser()
         self.chat.setOpenExternalLinks(False)
         lv.addWidget(self.chat, 1)
+        self.live_box = QLabel()
+        self.live_box.setWordWrap(True)
+        self.live_box.setTextFormat(Qt.RichText)
+        self.live_box.setStyleSheet("QLabel{background:#fff8e1;border:2px dashed #ffb300;"
+                                    "border-radius:6px;padding:8px}")
+        self.live_box.setVisible(False)
+        lv.addWidget(self.live_box)
         ti = QHBoxLayout()
         self.cb_type_sp = QComboBox()
         self.cb_type_sp.addItem("Người A", "A")
@@ -517,6 +556,9 @@ class Main(QMainWindow):
         self.cfg["lang_a"] = self.cb_lang.currentData()
         self.cfg["speaker_mode"] = self.cb_spk.currentData()
         self.cfg["device"] = self.cb_dev.currentData()
+        self.cfg["live"] = self.chk_live.isChecked()
+        if not self.cfg["live"]:
+            self.live_box.setVisible(False)
         if self.cfg["lang_a"]:
             self.proc.known_a = self.cfg["lang_a"]
         self.update_manual_buttons()
@@ -594,7 +636,8 @@ class Main(QMainWindow):
             self.meter.setValue(0)
 
     def early_check(self):
-        """Nhận biết ngôn ngữ SỚM ngay khi người nói vừa bắt đầu (0,9 giây và 2,2 giây đầu)."""
+        """Nhận biết ngôn ngữ SỚM (0,9 giây, 2,2 giây đầu) và DỊCH LIÊN TỤC khi người nói đang nói
+        (cập nhật khoảng 1,5 giây/lần). Khi dứt câu, bản dịch đầy đủ, chính xác sẽ được chốt vào hội thoại."""
         if self.early_running or self.proc.rec is None or not self.listener.speaking():
             return
         uid, part = self.listener.partial()
@@ -602,24 +645,65 @@ class Main(QMainWindow):
             return
         dur = len(part) / engine.SR
         stage = self.early_stage.get(uid, 0)
-        if not ((stage == 0 and dur >= 0.9) or (stage == 1 and dur >= 2.2)):
+        live = self.cfg.get("live", True)
+        if stage == 0 and dur >= 0.9 or stage == 1 and dur >= 2.2:
+            detect = True
+        elif stage >= 2 and live and dur >= self.early_last.get(uid, 0) + 1.5:
+            detect = False
+        else:
             return
         self.early_stage[uid] = stage + 1
+        self.early_last[uid] = dur
         self.early_running = True
+        if len(part) > engine.SR * 15:          # câu rất dài: chỉ dịch tạm 15 giây cuối
+            part = part[-engine.SR * 15:]
+            cut = True
+        else:
+            cut = False
 
         def run():
             try:
-                lang, _, probs = self.proc.recognize(part, early=True)
-                if stage == 1 and probs:
-                    top = max(probs.values())
-                    self.proc.hints[uid] = (probs, top)
-                sp = self.proc.guess_speaker(lang)
-                self.bus.early.emit(uid, "Người %s · %s" % (sp, langs.name(lang)))
+                text = ""
+                if detect:
+                    lang, text, probs = self.proc.recognize(part, early=True)
+                    self.early_lang[uid] = lang
+                    if stage == 1 and probs:
+                        self.proc.hints[uid] = (probs, max(probs.values()))
+                    sp = self.proc.guess_speaker(lang)
+                    self.bus.early.emit(uid, "Người %s · %s" % (sp, langs.name(lang)))
+                else:
+                    lang = self.early_lang.get(uid, "en")
+                    sp = self.proc.guess_speaker(lang)
+                if not live:
+                    return
+                if not text:
+                    text = self.proc.transcribe_as(part, lang, fast=True)
+                text = text.strip()
+                if not text or uid in self.final_uids:
+                    return
+                vi, other, olang = self.proc.live_translate(lang, text)
+                e = html.escape
+                pre = "… " if cut else ""
+                head = ("<span style='color:#e65100;font-weight:bold'>🔴 Đang dịch liên tục – Người %s "
+                        "(%s)</span><br>" % (sp, e(langs.name(lang))))
+                if lang != "vi":
+                    body = "<span style='color:#546e7a'>%s%s</span><br><b>🇻🇳 %s%s</b>" % (pre, e(text), pre, e(vi))
+                else:
+                    body = "<b>%s%s</b><br><span style='color:#546e7a'>→ %s: %s%s</span>" % (
+                        pre, e(text), e(langs.name(olang)), pre, e(other))
+                self.bus.live.emit(uid, head + body)
             except Exception:
                 pass
             finally:
                 self.early_running = False
         threading.Thread(target=run, daemon=True).start()
+
+    def on_live(self, uid, html_text):
+        if uid in self.final_uids or not self.cfg.get("live", True):
+            return
+        self.live_uid = uid
+        self.live_box.setText(html_text)
+        self.live_box.setVisible(True)
 
     def on_early(self, uid, text):
         self.early_text[uid] = text
@@ -660,6 +744,12 @@ class Main(QMainWindow):
         self.lbl_status.setText("⚠ " + s.splitlines()[-1][:150])
 
     def on_turn(self, t):
+        uid = t.get("uid")
+        if uid is not None:
+            self.final_uids.add(uid)
+            if self.live_uid == uid or self.live_uid is None or (self.listener and not self.listener.speaking()):
+                self.live_box.setVisible(False)
+                self.live_uid = None
         self.turns.append(t)
         self.append_turn_html(t)
         self.autosave()

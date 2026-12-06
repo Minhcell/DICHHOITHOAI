@@ -112,7 +112,7 @@ jobs:
           cat > dist/DichHoiThoai/HUONG_DAN.txt <<'TXT'
           DỊCH HỘI THOẠI AI - BẢN PC
           1. Giải nén toàn bộ thư mục, chạy DichHoiThoai.exe (không cần cài đặt, chạy được trên máy không có mạng).
-          2. Bấm BẮT ĐẦU NGHE (F5). Mỗi người nói xong 1 câu, dừng lại khoảng 0,8 giây thì app dịch trọn câu đó.
+          2. Bấm BẮT ĐẦU NGHE (F5). Đang nói đã dịch liên tục (khung vàng); khi dừng/ngắt hơi thì bản dịch đầy đủ được chốt vào hội thoại.
           3. Tự nhận theo ngôn ngữ: ai nói tiếng Việt là Người B, nói tiếng nước ngoài là Người A.
              Chọn tay: bấm Người A / Người B (phím F1 / F2) trước khi nói.
           4. Có mạng: dịch online chính xác hơn. Không mạng: tự dịch offline bằng mô hình trong thư mục models.

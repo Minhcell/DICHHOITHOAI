@@ -93,6 +93,7 @@ class Segmenter:
         self.post_frames = int(post_pad * SR / self.FRAME)
         self.min_speech = min_speech
         self.max_speech = max_speech
+        self.long_cut = 8.0
         self.reset()
 
     def reset(self):
@@ -153,8 +154,8 @@ class Segmenter:
             self.silent += 1
         dur = len(self.cur) * fsec
         need = self.silence_sec
-        if dur > self.max_speech * 0.7:
-            need = min(need, 0.35)   # câu dài: chốt ở khoảng nghỉ ngắn
+        if dur > self.long_cut:
+            need = min(need, 0.3)    # nói liền mạch dài: chốt ở khoảng ngắt hơi ngắn để dịch liên tục
         if self.silent * fsec >= need or dur >= self.max_speech:
             return self._finish()
         return None
@@ -198,11 +199,11 @@ class Recognizer:
             probs = dict(info.all_language_probs or [(info.language, info.language_probability)])
             return probs
 
-    def transcribe(self, audio, lang):
+    def transcribe(self, audio, lang, fast=False):
         lang = langs.base(lang)
         segs, info = self.model.transcribe(
-            audio, language=lang, beam_size=5, best_of=5,
-            temperature=[0.0, 0.2, 0.4, 0.6],
+            audio, language=lang, beam_size=1 if fast else 5, best_of=1 if fast else 5,
+            temperature=0.0 if fast else [0.0, 0.2, 0.4, 0.6],
             condition_on_previous_text=False, without_timestamps=True,
             vad_filter=False, no_speech_threshold=0.6,
             compression_ratio_threshold=2.4)

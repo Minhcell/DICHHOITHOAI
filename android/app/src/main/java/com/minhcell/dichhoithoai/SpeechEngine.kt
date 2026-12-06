@@ -120,7 +120,7 @@ class SpeechEngine(private val assets: AssetManager) {
                 minSilenceDuration = silenceSec,
                 minSpeechDuration = 0.25f,
                 windowSize = 512,
-                maxSpeechDuration = 25.0f,
+                maxSpeechDuration = 8.0f,   // nói liền mạch dài: chốt ở chỗ ngắt hơi để dịch liên tục
             ),
             sampleRate = SR,
             numThreads = 1,
@@ -152,7 +152,7 @@ class SpeechEngine(private val assets: AssetManager) {
     }
 
     @SuppressLint("MissingPermission")
-    fun start(onSegment: (FloatArray, Long) -> Unit, onError: (String) -> Unit) {
+    fun start(onSegment: (FloatArray, Long, Int) -> Unit, onError: (String) -> Unit) {
         if (running) return
         running = true
         thread = Thread {
@@ -212,7 +212,7 @@ class SpeechEngine(private val assets: AssetManager) {
         }.also { it.start() }
     }
 
-    private fun drain(v: Vad, onSegment: (FloatArray, Long) -> Unit) {
+    private fun drain(v: Vad, onSegment: (FloatArray, Long, Int) -> Unit) {
         while (!v.empty()) {
             val seg = v.front()
             v.pop()
@@ -224,7 +224,10 @@ class SpeechEngine(private val assets: AssetManager) {
             val audio = if (s1 > s0 && s0 <= segStart) {
                 FloatArray((s1 - s0).toInt()) { ring[((s0 + it) % ringSize).toInt()] }
             } else seg.samples
-            if (audio.size >= SR * 0.3) onSegment(audio, System.currentTimeMillis())
+            val id = uttId
+            // nếu người nói vẫn đang nói tiếp (câu dài bị chốt giữa chừng) -> bắt đầu đoạn mới
+            if (v.isSpeechDetected()) { speechStart = segStart + seg.samples.size; uttId++ } else speechStart = -1L
+            if (audio.size >= SR * 0.3) onSegment(audio, System.currentTimeMillis(), id)
         }
     }
 
