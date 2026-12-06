@@ -11,6 +11,8 @@ permissions:
 
 env:
   SHERPA_VER: v2.0.3
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: "1"
 
 jobs:
   pc:
