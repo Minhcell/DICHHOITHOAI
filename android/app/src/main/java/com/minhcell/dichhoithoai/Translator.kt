@@ -77,13 +77,19 @@ class Translator(private val ctx: Context) {
         val s = mlkitCode(src) ?: return null
         val t = mlkitCode(tgt) ?: return null
         if (!isDownloaded(src) || !isDownloaded(tgt)) return null
+        // tiếng Quảng Đông: đổi khẩu ngữ sang Phổ thông + chữ giản thể trước khi dịch bằng gói "zh"
+        val input = when {
+            src == "yue" -> Langs.t2s(Langs.yueToZh(text))
+            Langs.isChinese(src) -> Langs.t2s(text)
+            else -> text
+        }
         val key = "$s>$t"
         val client = clients.getOrPut(key) {
             Translation.getClient(TranslatorOptions.Builder().setSourceLanguage(s).setTargetLanguage(t).build())
         }
         return try {
             // dịch từng câu để không bị bỏ sót nội dung
-            val parts = Langs.splitSentences(text).map { Tasks.await(client.translate(it), 60, TimeUnit.SECONDS) }
+            val parts = Langs.splitSentences(input).map { Tasks.await(client.translate(it), 60, TimeUnit.SECONDS) }
             val out = parts.joinToString(if (Langs.noSpace(tgt)) "" else " ").trim()
             if (tgt in Langs.TRAD) Langs.s2t(out) else out
         } catch (e: Exception) { null }

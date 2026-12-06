@@ -161,12 +161,17 @@ class Processor(threading.Thread):
             except Exception:
                 pass
         if self.trans is not None:
-            return self.trans.translate(text, src, tgt), False
+            try:
+                return self.trans.translate(text, src, tgt), False
+            except ValueError:
+                pass
         if not online:
             try:
                 return engine.online_translate(text, src, tgt), True
             except Exception:
                 pass
+        if not langs.NLLB.get(src) or not langs.NLLB.get(tgt):
+            return "(%s chỉ dịch được khi có mạng)" % langs.name(src if not langs.NLLB.get(src) else tgt), False
         return "(Chưa dịch được: không có mạng và thiếu mô hình dịch offline)", False
 
     def pick_speaker(self, lang):

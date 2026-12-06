@@ -399,11 +399,11 @@ class MainActivity : AppCompatActivity() {
         var (text, lang) = engine.recognize(samples, "")
         if (lang == "yue") lang = "zh"
         val detected = lang
-        if (fixed.isNotEmpty()) {
+        if (fixed.isNotEmpty() && Langs.base(fixed).isNotEmpty()) {
             val fb = Langs.base(fixed)
             if (lang != fb && lang != "vi" && !Langs.looksVietnamese(text)) lang = fb
         } else {
-            val kb = ka?.let { Langs.base(it) }
+            val kb = ka?.let { Langs.base(it) }?.ifEmpty { null }
             if (lang !in Langs.CODES) lang = kb ?: "en"
             else if (kb != null && lang != "vi" && lang != kb && dur < 2.0f && !Langs.looksVietnamese(text)) lang = kb
         }
@@ -736,7 +736,8 @@ class MainActivity : AppCompatActivity() {
             ui.post {
                 val checked = have.copyOf()
                 AlertDialog.Builder(this).setTitle("Gói dịch offline (mỗi gói ~30MB, cần mạng khi tải)")
-                    .setMultiChoiceItems(items.map { (if (have[items.indexOf(it)]) "✅ " else "") + it.second }.toTypedArray(), checked) { _, w, c -> checked[w] = c }
+                    .setMultiChoiceItems(items.map { (if (have[items.indexOf(it)]) "✅ " else "") +
+                        (if (it.first == "zh") "Tiếng Trung – gồm Phổ thông, phồn thể, Quảng Đông, giọng địa phương" else it.second) }.toTypedArray(), checked) { _, w, c -> checked[w] = c }
                     .setPositiveButton("Tải các gói đã chọn") { _, _ ->
                         if (!tr.internetOk()) { toast("Cần kết nối mạng để tải gói offline"); return@setPositiveButton }
                         val need = items.indices.filter { checked[it] && !have[it] }.map { items[it].first }.toMutableList()
@@ -795,7 +796,8 @@ class MainActivity : AppCompatActivity() {
             "Câu của A được dịch sang tiếng Việt; câu của B được dịch sang ngôn ngữ của A.\n" +
             "4. Chọn sẵn 'Người A nói' nếu biết trước ngôn ngữ để nhận biết chính xác hơn.\n" +
             "5. Chế độ Offline: nhận dạng giọng nói chạy trên máy; dịch offline cần tải gói ngôn ngữ 1 lần (⋮ → Tải gói dịch offline). " +
-            "Tiếng Lào, Khmer, Myanmar chỉ dịch được khi online.\n" +
+            "Tiếng Lào, Khmer, Myanmar, Tây Tạng, Duy Ngô Nhĩ, Mông Cổ, Kazakh, H'Mông chỉ dịch được khi online. " +
+            "Duy Ngô Nhĩ và H'Mông chưa có mô hình nhận giọng nói – gõ chữ để dịch.\n" +
             "Tiếng Trung: tự phân biệt Phổ thông và Quảng Đông; chọn sẵn phồn thể / Mân Nam / Triều Châu / Hakka ở mục 'Người A nói' để hiển thị và dịch đúng kiểu chữ.\n" +
             "6. Bấm 📝 TÓM TẮT để tổng hợp nội dung hai người. Có khóa Gemini (miễn phí) thì tóm tắt bằng AI khi online.\n" +
             "7. Lịch sử tự lưu; ⋮ → Lưu vào Download để lấy file TXT."

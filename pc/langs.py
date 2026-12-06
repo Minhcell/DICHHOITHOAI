@@ -14,6 +14,12 @@ LANGS = [
     ("zh-teo", "Tiếng Triều Châu (gần đúng)", "zho_Hant"),
     ("hak", "Tiếng Khách Gia / Hakka (gần đúng)", "zho_Hant"),
     ("wuu", "Tiếng Thượng Hải / tiếng Ngô (gần đúng)", "zho_Hans"),
+    # Tiếng các dân tộc thiểu số ở Trung Quốc
+    ("bo", "Tiếng Tây Tạng", "bod_Tibt"),
+    ("ug", "Tiếng Duy Ngô Nhĩ (Uyghur – Tân Cương)", "uig_Arab"),
+    ("mn", "Tiếng Mông Cổ", "khk_Cyrl"),
+    ("kk", "Tiếng Kazakh", "kaz_Cyrl"),
+    ("hmn", "Tiếng H'Mông / Miêu", ""),
     ("ja", "Tiếng Nhật", "jpn_Jpan"),
     ("ko", "Tiếng Hàn", "kor_Hang"),
     ("fr", "Tiếng Pháp", "fra_Latn"),
@@ -68,6 +74,8 @@ NO_SPACE = CHINESE | {"ja", "th", "lo", "km", "my"}
 GOOGLE = {"zh": "zh-CN", "zh-sc": "zh-CN", "zh-db": "zh-CN", "wuu": "zh-CN",
           "zh-Hant": "zh-TW", "nan": "zh-TW", "zh-teo": "zh-TW", "hak": "zh-TW",
           "yue": "yue", "he": "iw"}
+# Ngôn ngữ Whisper KHÔNG nhận dạng được giọng nói (chỉ dịch văn bản gõ vào)
+NO_VOICE = {"ug", "hmn"}
 
 
 def is_chinese(code):
@@ -76,7 +84,9 @@ def is_chinese(code):
 
 def base(code):
     """Mã dùng cho Whisper (nhóm tiếng Trung quy về 'zh')."""
-    return "zh" if code in CHINESE else code
+    if code in CHINESE:
+        return "zh"
+    return None if code in NO_VOICE else code
 
 
 def zh_label(detected, fixed=None, known=None):

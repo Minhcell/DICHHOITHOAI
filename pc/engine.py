@@ -243,7 +243,7 @@ def choose_language(probs, fixed_a=None, known_a=None):
     - Nếu tự động: ưu tiên các ngôn ngữ đã xuất hiện trong cuộc hội thoại,
       chỉ đổi sang ngôn ngữ mới khi máy đủ chắc chắn.
     """
-    fixed_a = langs.base(fixed_a) if fixed_a else None
+    fixed_a = langs.base(fixed_a) if fixed_a else None   # None nếu ngôn ngữ không có giọng nói
     known_a = langs.base(known_a) if known_a else None
     if probs and "yue" in probs:
         probs = dict(probs)
@@ -306,6 +306,8 @@ class OfflineTranslator:
         if not sents or src == tgt:
             return text
         s_code, t_code = langs.NLLB.get(src, "eng_Latn"), langs.NLLB.get(tgt, "vie_Latn")
+        if not s_code or not t_code:
+            raise ValueError("Không có gói dịch offline cho ngôn ngữ này")
         batch = [[s_code] + self.sp.encode(s, out_type=str) + ["</s>"] for s in sents]
         res = self.tr.translate_batch(batch, target_prefix=[[t_code]] * len(batch),
                                       beam_size=4, max_decoding_length=256,

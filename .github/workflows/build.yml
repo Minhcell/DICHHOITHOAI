@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   SHERPA_VER: v2.0.3
   PYTHONIOENCODING: utf-8
@@ -93,6 +97,9 @@ jobs:
               print(os.path.basename(f), z.transcribe(a))
           print("ZH(yue)->VI:", t.translate("呢幾個字都表達唔到我想講嘅意思。", "yue", "vi"))
           print("VI->ZH-Hant:", t.translate("Xin chào, rất vui được gặp bạn.", "vi", "zh-Hant"))
+          print("BO->VI:", t.translate("བཀྲ་ཤིས་བདེ་ལེགས།", "bo", "vi"))
+          print("UG->VI:", t.translate("ياخشىمۇسىز، سىزنى كۆرگىنىمدىن خۇشالمەن.", "ug", "vi"))
+          print("MN->VI:", t.translate("Сайн байна уу? Таныг харсандаа баяртай байна.", "mn", "vi"))
           PY
 
       - name: Build exe
