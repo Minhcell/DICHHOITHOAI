@@ -1,0 +1,724 @@
+package com.minhcell.dichhoithoai
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.text.InputType
+import android.view.Gravity
+import android.view.Menu
+import android.view.MenuItem
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var engine: SpeechEngine
+    private lateinit var tr: Translator
+    private lateinit var prefs: SharedPreferences
+    private val exec = Executors.newSingleThreadExecutor()
+    private val bg = Executors.newSingleThreadExecutor()
+    private val ui = Handler(Looper.getMainLooper())
+    private val turns = ArrayList<Turn>()
+    private val pending = AtomicInteger(0)
+
+    @Volatile private var ready = false
+    @Volatile private var knownA: String? = null
+    @Volatile private var lastSpeaker = "B"
+    @Volatile private var manualSpeaker = "A"
+    @Volatile private var busyText: String? = null
+    private var lastSummary = ""
+
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+
+    // view
+    private lateinit var spMode: Spinner
+    private lateinit var spLang: Spinner
+    private lateinit var spSpeaker: Spinner
+    private lateinit var rowManual: LinearLayout
+    private lateinit var btnA: Button
+    private lateinit var btnB: Button
+    private lateinit var seek: SeekBar
+    private lateinit var lblSeek: TextView
+    private lateinit var lblStatus: TextView
+    private lateinit var meter: ProgressBar
+    private lateinit var chat: LinearLayout
+    private lateinit var scroll: ScrollView
+    private lateinit var btnMic: Button
+    private lateinit var edInput: EditText
+
+    private val modeKeys = listOf("auto", "online", "offline")
+    private val modeNames = listOf("Tự động (có mạng → online)", "Online", "Offline")
+    private val langCodes = listOf("") + Langs.LIST.map { it.first }.filter { it != "vi" }
+    private val langNames = listOf("🔎 Tự động nhận biết") + Langs.LIST.filter { it.first != "vi" }.map { it.second }
+    private val spkKeys = listOf("lang", "alternate", "manual")
+    private val spkNames = listOf("Tự nhận theo ngôn ngữ (Việt = B)", "Luân phiên A ↔ B", "Chọn tay (bấm A / B)")
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
+        engine = SpeechEngine(assets)
+        engine.silenceSec = prefs.getFloat("silence", 0.8f)
+        tr = Translator(this)
+        Langs.loadS2T(assets)
+        title = "Dịch Hội Thoại AI"
+        setContentView(buildUi())
+        knownA = prefs.getString("lang_a", "")?.ifEmpty { null }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+        }
+        lblStatus.text = "Đang nạp mô hình nhận dạng giọng nói… (lần đầu mất vài giây)"
+        exec.execute {
+            try {
+                engine.load()
+                ui.post { lblStatus.text = "Đang nạp mô hình tiếng Trung / Quảng Đông…" }
+                try { engine.loadZh() } catch (e: Throwable) {
+                    ui.post { toast("Không nạp được mô hình tiếng Trung: ${e.message}") }
+                }
+                ready = true
+                ui.post {
+                    btnMic.isEnabled = true
+                    lblStatus.text = "✅ Sẵn sàng. Bấm nút micro để bắt đầu nghe."
+                }
+            } catch (e: Throwable) {
+                ui.post { lblStatus.text = "⚠ Lỗi nạp mô hình: ${e.message}" }
+            }
+        }
+        ui.post(ticker)
+    }
+
+    // ------------------------------------------------------------------ giao diện
+    private fun spinner(items: List<String>, sel: Int, onSel: (Int) -> Unit): Spinner {
+        val s = Spinner(this)
+        val ad = ArrayAdapter(this, android.R.layout.simple_spinner_item, items)
+        ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        s.adapter = ad
+        s.setSelection(sel.coerceIn(0, items.size - 1))
+        s.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) = onSel(pos)
+            override fun onNothingSelected(p: AdapterView<*>?) {}
+        }
+        return s
+    }
+
+    private fun label(t: String, bold: Boolean = false, size: Float = 13f): TextView =
+        TextView(this).apply {
+            text = t; textSize = size
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#37474f"))
+        }
+
+    private fun row(vararg views: View, weights: FloatArray? = null): LinearLayout {
+        val l = LinearLayout(this)
+        l.orientation = LinearLayout.HORIZONTAL
+        l.gravity = Gravity.CENTER_VERTICAL
+        views.forEachIndexed { i, v ->
+            val w = weights?.getOrNull(i) ?: 0f
+            l.addView(v, LinearLayout.LayoutParams(if (w > 0) 0 else ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, w))
+        }
+        return l
+    }
+
+    private fun roundBg(color: String, radius: Int = 10, stroke: String? = null): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(Color.parseColor(color)); cornerRadius = dp(radius).toFloat()
+            if (stroke != null) setStroke(dp(2), Color.parseColor(stroke))
+        }
+
+    private fun buildUi(): View {
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        root.setPadding(dp(8), dp(6), dp(8), dp(4))
+        root.setBackgroundColor(Color.parseColor("#fafafa"))
+
+        spMode = spinner(modeNames, modeKeys.indexOf(prefs.getString("mode", "auto") ?: "auto")) {
+            prefs.edit().putString("mode", modeKeys[it]).apply()
+        }
+        spLang = spinner(langNames, langCodes.indexOf(prefs.getString("lang_a", "") ?: "")) {
+            prefs.edit().putString("lang_a", langCodes[it]).apply()
+            if (langCodes[it].isNotEmpty()) knownA = langCodes[it]
+        }
+        root.addView(row(label("Chế độ: "), spMode, weights = floatArrayOf(0f, 1f)))
+        root.addView(row(label("Người A nói: "), spLang, label("  B: Tiếng Việt", true), weights = floatArrayOf(0f, 1f, 0f)))
+
+        spSpeaker = spinner(spkNames, spkKeys.indexOf(prefs.getString("spk", "lang") ?: "lang")) {
+            prefs.edit().putString("spk", spkKeys[it]).apply()
+            rowManual.visibility = if (spkKeys[it] == "manual") View.VISIBLE else View.GONE
+        }
+        root.addView(row(label("Phân người nói: "), spSpeaker, weights = floatArrayOf(0f, 1f)))
+
+        btnA = Button(this).apply { text = "NGƯỜI A ĐANG NÓI"; setOnClickListener { setManual("A") } }
+        btnB = Button(this).apply { text = "NGƯỜI B ĐANG NÓI"; setOnClickListener { setManual("B") } }
+        rowManual = row(btnA, btnB, weights = floatArrayOf(1f, 1f))
+        rowManual.visibility = if (prefs.getString("spk", "lang") == "manual") View.VISIBLE else View.GONE
+        root.addView(rowManual)
+        setManual("A")
+
+        seek = SeekBar(this).apply {
+            max = 21
+            progress = ((engine.silenceSec * 10).toInt() - 4).coerceIn(0, 21)
+        }
+        lblSeek = label("")
+        seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
+                val v = (p + 4) / 10f
+                engine.silenceSec = v
+                lblSeek.text = String.format(Locale.US, "%.1f giây", v)
+                prefs.edit().putFloat("silence", v).apply()
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+        lblSeek.text = String.format(Locale.US, "%.1f giây", engine.silenceSec)
+        root.addView(row(label("Chốt câu khi im lặng: "), seek, lblSeek, weights = floatArrayOf(0f, 1f, 0f)))
+
+        lblStatus = label("", true, 13f)
+        meter = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+        root.addView(lblStatus)
+        root.addView(meter, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)))
+
+        scroll = ScrollView(this)
+        chat = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(4), 0, dp(4)) }
+        scroll.addView(chat)
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        edInput = EditText(this).apply {
+            hint = "Gõ câu cần dịch…"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            setOnEditorActionListener { _, _, _ -> sendText(); true }
+        }
+        val bSend = Button(this).apply { text = "Dịch"; setOnClickListener { sendText() } }
+        root.addView(row(edInput, bSend, weights = floatArrayOf(1f, 0f)))
+
+        btnMic = Button(this).apply {
+            text = "🎙  BẮT ĐẦU NGHE"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            background = roundBg("#1e88e5", 24)
+            isEnabled = false
+            setOnClickListener { toggleListen() }
+        }
+        val bSum = Button(this).apply {
+            text = "📝 TÓM TẮT"
+            setTextColor(Color.WHITE)
+            background = roundBg("#43a047", 24)
+            setOnClickListener { doSummary() }
+        }
+        val r = row(btnMic, View(this), bSum, weights = floatArrayOf(2f, 0f, 1f))
+        (r.getChildAt(1).layoutParams as LinearLayout.LayoutParams).width = dp(8)
+        root.addView(r, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)))
+
+        val foot = label("COPYRIGHT BY @ THANH MINH - ĐỘI 1 - PA06", size = 10f).apply {
+            gravity = Gravity.CENTER; setTextColor(Color.parseColor("#90a4ae"))
+        }
+        root.addView(foot, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        return root
+    }
+
+    private fun setManual(sp: String) {
+        manualSpeaker = sp
+        btnA.background = roundBg(if (sp == "A") "#bbdefb" else "#eeeeee", 8, if (sp == "A") "#1e88e5" else null)
+        btnB.background = roundBg(if (sp == "B") "#c8e6c9" else "#eeeeee", 8, if (sp == "B") "#43a047" else null)
+    }
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (engine.running) {
+                meter.progress = (engine.level * 600).toInt().coerceIn(0, 100)
+                val b = busyText
+                val speaking = engine.speechDetected()
+                val et = earlyText[engine.uttId]
+                lblStatus.text = when {
+                    b != null -> b
+                    speaking && et != null -> "🔴 Đang nghe: $et … (dứt câu mới dịch)"
+                    speaking -> "🔴 Đang nghe người nói… (chờ dứt câu mới dịch)"
+                    else -> "🎙 Sẵn sàng – mời nói"
+                }
+                if (speaking) earlyCheck()
+            } else {
+                meter.progress = 0
+                busyText?.let { lblStatus.text = it }
+            }
+            ui.postDelayed(this, 150)
+        }
+    }
+
+    // ---- nhận biết ngôn ngữ SỚM khi người nói vừa bắt đầu (≈1 giây và 2,2 giây đầu)
+    private val earlyExec = Executors.newSingleThreadExecutor()
+    private val earlyText = java.util.concurrent.ConcurrentHashMap<Int, String>()
+    private val earlyStage = HashMap<Int, Int>()
+    @Volatile private var earlyRunning = false
+
+    private fun earlyCheck() {
+        if (earlyRunning || !ready) return
+        val uid = engine.uttId
+        val part = engine.partialAudio() ?: return
+        val dur = part.size / SpeechEngine.SR.toFloat()
+        val stage = earlyStage[uid] ?: 0
+        if (!((stage == 0 && dur >= 1.0f) || (stage == 1 && dur >= 2.2f))) return
+        earlyStage[uid] = stage + 1
+        earlyRunning = true
+        earlyExec.execute {
+            try {
+                val (lang, _) = recognize(part, true)
+                earlyText[uid] = "Người ${guessSpeaker(lang)} · ${Langs.name(lang)}"
+                if (earlyText.size > 50) { earlyText.clear() }
+            } catch (_: Throwable) {
+            } finally { earlyRunning = false }
+        }
+    }
+
+    private fun guessSpeaker(lang: String): String = when (spkMode()) {
+        "manual" -> manualSpeaker
+        "alternate" -> if (lastSpeaker == "B") "A" else "B"
+        else -> if (lang == "vi") "B" else "A"
+    }
+
+    /** Nhận biết ngôn ngữ + nhận dạng. Trả về (mã ngôn ngữ, văn bản). */
+    private fun recognize(samples: FloatArray, early: Boolean): Pair<String, String> {
+        val dur = samples.size / SpeechEngine.SR.toFloat()
+        val fixed = fixedA()
+        val ka = knownA
+        var (text, lang) = engine.recognize(samples, "")
+        if (lang == "yue") lang = "zh"
+        val detected = lang
+        if (fixed.isNotEmpty()) {
+            val fb = Langs.base(fixed)
+            if (lang != fb && lang != "vi" && !Langs.looksVietnamese(text)) lang = fb
+        } else {
+            val kb = ka?.let { Langs.base(it) }
+            if (lang !in Langs.CODES) lang = kb ?: "en"
+            else if (kb != null && lang != "vi" && lang != kb && dur < 2.0f && !Langs.looksVietnamese(text)) lang = kb
+        }
+        if (lang == "zh") {
+            if (engine.hasZh) {
+                val (t2, d) = engine.recognizeZh(samples)
+                if (d in setOf("en", "ja", "ko") && !early) { text = t2; lang = d }
+                else { text = t2; lang = Langs.zhLabel(if (d == "yue") "yue" else "zh", fixed.ifEmpty { null }, ka) }
+            } else {
+                if (!early) text = engine.recognize(samples, "zh").first
+                lang = Langs.zhLabel("zh", fixed.ifEmpty { null }, ka)
+            }
+        } else if (!early && lang != detected) {
+            text = engine.recognize(samples, lang).first
+        }
+        if (lang in Langs.TRAD) text = Langs.s2t(text)
+        if (lang != "vi" && Langs.looksVietnamese(text)) lang = "vi"
+        return lang to text
+    }
+
+    private fun setBusy(t: String?) {
+        busyText = t
+        if (t == null && !engine.running) ui.post { if (ready) lblStatus.text = "✅ Đã xong – sẵn sàng." }
+    }
+
+    private fun toggleListen() {
+        if (!ready) return
+        if (engine.running) {
+            engine.stop()
+            btnMic.text = "🎙  BẮT ĐẦU NGHE"
+            btnMic.background = roundBg("#1e88e5", 24)
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            lblStatus.text = "Đã dừng nghe."
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+            return
+        }
+        engine.start({ samples, t -> onSegment(samples, t) }, { err ->
+            ui.post { toast("Lỗi micro: $err"); btnMic.text = "🎙  BẮT ĐẦU NGHE"; btnMic.background = roundBg("#1e88e5", 24) }
+        })
+        btnMic.text = "⏹  DỪNG NGHE"
+        btnMic.background = roundBg("#e53935", 24)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    // ------------------------------------------------------------------ xử lý
+    private fun mode() = modeKeys[spMode.selectedItemPosition.coerceAtLeast(0)]
+    private fun fixedA() = langCodes[spLang.selectedItemPosition.coerceAtLeast(0)]
+    private fun spkMode() = spkKeys[spSpeaker.selectedItemPosition.coerceAtLeast(0)]
+
+    private fun useOnline(): Boolean = when (mode()) {
+        "online" -> true
+        "offline" -> false
+        else -> tr.internetOk()
+    }
+
+    private val hallu = listOf("subtitles by", "amara.org", "thanks for watching", "cảm ơn các bạn đã theo dõi",
+        "hãy subscribe", "đăng ký kênh", "ghiền mì gõ", "字幕")
+
+    private fun onSegment(samples: FloatArray, t: Long) {
+        pending.incrementAndGet()
+        exec.execute {
+            try { handleAudio(samples, t) } catch (e: Throwable) {
+                ui.post { toast("Lỗi xử lý: ${e.message}") }
+            } finally {
+                if (pending.decrementAndGet() == 0) setBusy(null)
+            }
+        }
+    }
+
+    private fun handleAudio(samples: FloatArray, tEnd: Long) {
+        val dur = samples.size / SpeechEngine.SR.toFloat()
+        setBusy(String.format(Locale.US, "Đang nhận dạng câu nói (%.1f giây)…", dur))
+        val (lang, text) = recognize(samples, false)
+        if (text.trim(' ', '.', ',', '!', '?', '…', '。', '，', '！', '？').isEmpty()) return
+        val low = text.lowercase()
+        if (low.length < 80 && hallu.any { low.contains(it) }) return
+        val sp = pickSpeaker(lang)
+        finishTurn(sp, lang, text, tEnd - (dur * 1000).toLong(), useOnline())
+    }
+
+    private fun pickSpeaker(lang: String): String {
+        val sp = when (spkMode()) {
+            "manual" -> manualSpeaker
+            "alternate" -> if (lastSpeaker == "B") "A" else "B"
+            else -> if (lang == "vi") "B" else "A"
+        }
+        lastSpeaker = sp
+        return sp
+    }
+
+    private fun finishTurn(sp: String, lang: String, text: String, t: Long, online: Boolean) {
+        val fixed = fixedA()
+        setBusy("Người $sp (${Langs.name(lang)}) – đang dịch…")
+        val turn = if (lang != "vi") {
+            knownA = lang
+            val (vi, on) = tr.translate(text, lang, "vi", online)
+            Turn(sp, lang, text, vi, "", "", t, on)
+        } else {
+            val target = fixed.ifEmpty { knownA ?: "en" }
+            val (o, on) = tr.translate(text, "vi", target, online)
+            Turn(sp, lang, text, text, o, target, t, on)
+        }
+        ui.post {
+            turns.add(turn)
+            addBubble(turn, turns.size)
+            autosave()
+            if (prefs.getBoolean("tts", false)) speak(turn)
+        }
+    }
+
+    private fun sendText() {
+        val t = edInput.text.toString().trim()
+        if (t.isEmpty()) return
+        edInput.setText("")
+        val sp = if (spkMode() == "manual") manualSpeaker else if (Langs.looksVietnamese(t)) "B" else "A"
+        pending.incrementAndGet()
+        exec.execute {
+            try {
+                val fixed = fixedA()
+                val ka = knownA
+                val lang = when {
+                    Langs.looksVietnamese(t) -> "vi"
+                    Langs.hasHan(t) -> if (Langs.isChinese(fixed)) fixed else if (Langs.isChinese(ka)) ka!! else "zh"
+                    else -> fixed.ifEmpty { ka ?: "en" }
+                }
+                lastSpeaker = sp
+                finishTurn(sp, lang, t, System.currentTimeMillis(), useOnline())
+            } catch (e: Throwable) {
+                ui.post { toast("Lỗi: ${e.message}") }
+            } finally {
+                if (pending.decrementAndGet() == 0) setBusy(null)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ hiển thị
+    private fun addBubble(t: Turn, idx: Int) {
+        val isA = t.speaker == "A"
+        val fs = prefs.getInt("font", 16).toFloat()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundBg(if (isA) "#e3f2fd" else "#e8f5e9", 12, if (isA) "#90caf9" else "#a5d6a7")
+        }
+        val head = TextView(this).apply {
+            text = "Người ${t.speaker} · ${Langs.name(t.lang)} · ${Summary.hms(t.time)} · ${if (t.online) "online" else "offline"} · câu $idx"
+            textSize = fs - 4
+            setTextColor(Color.parseColor(if (isA) "#1565c0" else "#2e7d32"))
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        box.addView(head)
+        if (t.lang != "vi") {
+            box.addView(TextView(this).apply { text = t.text; textSize = fs; setTextColor(Color.parseColor("#455a64")); setTextIsSelectable(true) })
+            box.addView(TextView(this).apply {
+                text = "🇻🇳 ${t.vi}"; textSize = fs + 1; setTextColor(Color.BLACK)
+                setTypeface(typeface, Typeface.BOLD); setPadding(0, dp(4), 0, 0); setTextIsSelectable(true)
+            })
+        } else {
+            box.addView(TextView(this).apply {
+                text = t.text; textSize = fs + 1; setTextColor(Color.BLACK); setTypeface(typeface, Typeface.BOLD); setTextIsSelectable(true)
+            })
+            box.addView(TextView(this).apply {
+                text = "→ ${Langs.name(t.otherLang)}: ${t.other}"; textSize = fs; setTextColor(Color.parseColor("#455a64"))
+                setPadding(0, dp(4), 0, 0); setTextIsSelectable(true)
+            })
+        }
+        val lp = LinearLayout.LayoutParams((resources.displayMetrics.widthPixels * 0.86).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.gravity = if (isA) Gravity.START else Gravity.END
+        lp.topMargin = dp(6)
+        chat.addView(box, lp)
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun rerender() {
+        chat.removeAllViews()
+        turns.forEachIndexed { i, t -> addBubble(t, i + 1) }
+    }
+
+    private fun speak(t: Turn) {
+        val text = if (t.lang != "vi") t.vi else t.other
+        val lang = if (t.lang != "vi") "vi" else t.otherLang
+        val go = {
+            tts?.let { e ->
+                e.language = Locale.forLanguageTag(lang)
+                engine.muted = true
+                e.speak(text, TextToSpeech.QUEUE_ADD, null, "u" + System.currentTimeMillis())
+            }
+        }
+        if (tts == null) {
+            tts = TextToSpeech(this) { st ->
+                ttsReady = st == TextToSpeech.SUCCESS
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(id: String?) {}
+                    override fun onDone(id: String?) { ui.postDelayed({ engine.muted = false }, 300) }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(id: String?) { engine.muted = false }
+                })
+                if (ttsReady) ui.post { go() }
+            }
+        } else if (ttsReady) go()
+    }
+
+    // ------------------------------------------------------------------ tóm tắt, lưu
+    private fun doSummary() {
+        if (turns.isEmpty()) { toast("Chưa có nội dung hội thoại."); return }
+        val list = ArrayList(turns)
+        val key = prefs.getString("gemini_key", "") ?: ""
+        val model = prefs.getString("gemini_model", "gemini-flash-latest") ?: "gemini-flash-latest"
+        toast("Đang tóm tắt…")
+        bg.execute {
+            var s: String? = null
+            if (key.isNotBlank() && mode() != "offline" && tr.internetOk()) {
+                try { s = Summary.gemini(list, key, model) } catch (_: Exception) {}
+            }
+            val text = s ?: Summary.extractive(list)
+            ui.post {
+                lastSummary = text
+                showSummary(text)
+                autosave()
+            }
+        }
+    }
+
+    private fun showSummary(text: String) {
+        val tv = TextView(this).apply {
+            this.text = text; textSize = 15f; setTextIsSelectable(true); setPadding(dp(16), dp(8), dp(16), dp(8))
+            setTextColor(Color.BLACK)
+        }
+        val sv = ScrollView(this).apply { addView(tv) }
+        AlertDialog.Builder(this).setTitle("Tóm tắt hội thoại").setView(sv)
+            .setPositiveButton("Đóng", null)
+            .setNeutralButton("Sao chép") { _, _ -> copy(text) }
+            .setNegativeButton("Chia sẻ") { _, _ -> share(fullText()) }
+            .show()
+    }
+
+    private fun fullText(): String {
+        val df = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault())
+        val sb = StringBuilder("DỊCH HỘI THOẠI AI – Biên bản hội thoại ${df.format(Date())}\n\n")
+        sb.append(Summary.transcript(turns))
+        if (lastSummary.isNotBlank()) sb.append("\n").append(lastSummary)
+        return sb.toString()
+    }
+
+    private var sessionName: String? = null
+
+    private fun autosave() {
+        try {
+            val d = File(getExternalFilesDir(null), "LichSu"); d.mkdirs()
+            if (sessionName == null) sessionName = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            File(d, "HoiThoai_$sessionName.txt").writeText(fullText())
+        } catch (_: Exception) {}
+    }
+
+    private fun saveToDownloads() {
+        if (turns.isEmpty()) { toast("Chưa có nội dung."); return }
+        val name = "HoiThoai_" + SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date()) + ".txt"
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val cv = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DichHoiThoai")
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)!!
+                contentResolver.openOutputStream(uri)!!.use { it.write(fullText().toByteArray(Charsets.UTF_8)) }
+                toast("Đã lưu: Download/DichHoiThoai/$name")
+            } else {
+                val d = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), ""); d.mkdirs()
+                File(d, name).writeText(fullText())
+                toast("Đã lưu: ${File(d, name).absolutePath}")
+            }
+        } catch (e: Exception) { toast("Lỗi lưu: ${e.message}") }
+    }
+
+    private fun copy(text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("tomtat", text))
+        toast("Đã sao chép")
+    }
+
+    private fun share(text: String) {
+        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"; putExtra(Intent.EXTRA_TEXT, text)
+        }, "Chia sẻ hội thoại"))
+    }
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+    // ------------------------------------------------------------------ menu
+    override fun onCreateOptionsMenu(menu: Menu): Boolean {
+        menu.add(0, 1, 0, "Tải gói dịch offline")
+        menu.add(0, 2, 1, "Lưu hội thoại vào Download")
+        menu.add(0, 3, 2, "Chia sẻ hội thoại")
+        menu.add(0, 4, 3, "Cài đặt")
+        menu.add(0, 5, 4, "Xóa hội thoại")
+        menu.add(0, 6, 5, "Hướng dẫn")
+        return true
+    }
+
+    override fun onOptionsItemSelected(item: MenuItem): Boolean {
+        when (item.itemId) {
+            1 -> offlinePacks()
+            2 -> saveToDownloads()
+            3 -> if (turns.isNotEmpty()) share(fullText())
+            4 -> settings()
+            5 -> AlertDialog.Builder(this).setMessage("Xóa toàn bộ hội thoại hiện tại?")
+                .setPositiveButton("Xóa") { _, _ ->
+                    turns.clear(); chat.removeAllViews(); lastSummary = ""; sessionName = null
+                    knownA = fixedA().ifEmpty { null }
+                }.setNegativeButton("Hủy", null).show()
+            6 -> AlertDialog.Builder(this).setTitle("Hướng dẫn").setMessage(HELP).setPositiveButton("OK", null).show()
+            else -> return super.onOptionsItemSelected(item)
+        }
+        return true
+    }
+
+    private fun offlinePacks() {
+        val items = Langs.LIST.filter { tr.mlkitCode(it.first) != null && (!Langs.isChinese(it.first) || it.first == "zh") }
+        toast("Đang kiểm tra các gói đã tải…")
+        bg.execute {
+            val have = items.map { tr.isDownloaded(it.first) }.toBooleanArray()
+            ui.post {
+                val checked = have.copyOf()
+                AlertDialog.Builder(this).setTitle("Gói dịch offline (mỗi gói ~30MB, cần mạng khi tải)")
+                    .setMultiChoiceItems(items.map { (if (have[items.indexOf(it)]) "✅ " else "") + it.second }.toTypedArray(), checked) { _, w, c -> checked[w] = c }
+                    .setPositiveButton("Tải các gói đã chọn") { _, _ ->
+                        if (!tr.internetOk()) { toast("Cần kết nối mạng để tải gói offline"); return@setPositiveButton }
+                        val need = items.indices.filter { checked[it] && !have[it] }.map { items[it].first }.toMutableList()
+                        if (!have[items.indexOfFirst { it.first == "vi" }] && "vi" !in need) need.add(0, "vi")
+                        val del = items.indices.filter { !checked[it] && have[it] && items[it].first != "vi" }.map { items[it].first }
+                        bg.execute {
+                            del.forEach { tr.delete(it) }
+                            var ok = 0
+                            need.forEachIndexed { i, c ->
+                                setBusy("Đang tải gói ${Langs.name(c)} (${i + 1}/${need.size})…")
+                                if (tr.download(c)) ok++
+                            }
+                            setBusy(null)
+                            ui.post { toast("Đã tải xong $ok/${need.size} gói ngôn ngữ") }
+                        }
+                    }
+                    .setNegativeButton("Đóng", null).show()
+            }
+        }
+    }
+
+    private fun settings() {
+        val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0) }
+        val key = EditText(this).apply {
+            hint = "Khóa Gemini (không bắt buộc, để tóm tắt AI online)"
+            setText(prefs.getString("gemini_key", ""))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val model = EditText(this).apply { setText(prefs.getString("gemini_model", "gemini-flash-latest")) }
+        val cbTts = CheckBox(this).apply { text = "Đọc to bản dịch (tự tắt micro khi đọc)"; isChecked = prefs.getBoolean("tts", false) }
+        val font = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER; setText(prefs.getInt("font", 16).toString()) }
+        l.addView(label("Khóa Gemini:")); l.addView(key)
+        l.addView(label("Mô hình Gemini:")); l.addView(model)
+        l.addView(label("Cỡ chữ hội thoại (12–28):")); l.addView(font)
+        l.addView(cbTts)
+        AlertDialog.Builder(this).setTitle("Cài đặt").setView(l)
+            .setPositiveButton("Lưu") { _, _ ->
+                prefs.edit().putString("gemini_key", key.text.toString().trim())
+                    .putString("gemini_model", model.text.toString().trim().ifEmpty { "gemini-flash-latest" })
+                    .putBoolean("tts", cbTts.isChecked)
+                    .putInt("font", (font.text.toString().toIntOrNull() ?: 16).coerceIn(12, 28)).apply()
+                rerender()
+            }.setNegativeButton("Hủy", null).show()
+    }
+
+    override fun onDestroy() {
+        engine.stop()
+        tts?.shutdown()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val HELP = "1. Bấm 🎙 BẮT ĐẦU NGHE, đặt điện thoại giữa hai người.\n" +
+            "2. Mỗi người nói xong một câu và dừng lại (mặc định 0,8 giây) thì app mới dịch trọn câu – không cắt giữa chừng.\n" +
+            "3. 'Tự nhận theo ngôn ngữ': ai nói tiếng Việt là Người B, nói tiếng nước ngoài là Người A. " +
+            "Câu của A được dịch sang tiếng Việt; câu của B được dịch sang ngôn ngữ của A.\n" +
+            "4. Chọn sẵn 'Người A nói' nếu biết trước ngôn ngữ để nhận biết chính xác hơn.\n" +
+            "5. Chế độ Offline: nhận dạng giọng nói chạy trên máy; dịch offline cần tải gói ngôn ngữ 1 lần (⋮ → Tải gói dịch offline). " +
+            "Tiếng Lào, Khmer, Myanmar chỉ dịch được khi online.\n" +
+            "Tiếng Trung: tự phân biệt Phổ thông và Quảng Đông; chọn sẵn phồn thể / Mân Nam / Triều Châu / Hakka ở mục 'Người A nói' để hiển thị và dịch đúng kiểu chữ.\n" +
+            "6. Bấm 📝 TÓM TẮT để tổng hợp nội dung hai người. Có khóa Gemini (miễn phí) thì tóm tắt bằng AI khi online.\n" +
+            "7. Lịch sử tự lưu; ⋮ → Lưu vào Download để lấy file TXT."
+    }
+}

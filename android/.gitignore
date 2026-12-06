@@ -1,0 +1,8 @@
+.gradle/
+build/
+app/build/
+local.properties
+app/src/main/jniLibs/
+app/src/*/assets/whisper/
+app/src/main/assets/silero_vad.onnx
+app/src/main/assets/sensevoice/

@@ -1,0 +1,206 @@
+name: Build PC + APK
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  SHERPA_VER: v2.0.3
+
+jobs:
+  pc:
+    name: PC (Windows exe)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME#v}"; else V="1.0.${GITHUB_RUN_NUMBER}"; fi
+          echo "APP_VER=$V" >> $GITHUB_ENV
+
+      - name: Cache models
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: pc-models-whisper-small-nllb600m-v1
+
+      - name: Convert AI models (Whisper small + NLLB-200 600M, int8)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          python -m venv conv
+          source conv/Scripts/activate
+          python -m pip install -q --upgrade pip
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q "transformers==4.46.3" "ctranslate2==4.5.0" sentencepiece protobuf
+          mkdir -p models
+          ct2-transformers-converter --model openai/whisper-small --output_dir models/whisper \
+             --quantization int8 --copy_files tokenizer.json preprocessor_config.json
+          ct2-transformers-converter --model facebook/nllb-200-distilled-600M --output_dir models/nllb \
+             --quantization int8 --copy_files sentencepiece.bpe.model
+          curl -sSL -o models/silero_vad.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
+          ls -la models models/whisper models/nllb
+          deactivate
+
+      - name: Download SenseVoice (tiếng Trung + Quảng Đông)
+        run: |
+          if [ ! -f models/sensevoice/model.int8.onnx ]; then
+            curl -sSL -o sv.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2
+            tar xjf sv.tar.bz2
+            mkdir -p models/sensevoice
+            cp sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/tokens.txt models/sensevoice/
+            mkdir -p testwav && cp sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/test_wavs/*.wav testwav/ || true
+            rm -rf sv.tar.bz2 sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17
+          fi
+          ls -la models/sensevoice
+
+      - name: Install deps
+        run: |
+          python -m pip install -q --upgrade pip
+          pip install -q -r pc/requirements.txt pyinstaller==6.11.1
+
+      - name: Quick self-test (models load + translate)
+        run: |
+          cd pc
+          python - <<'PY'
+          import os, numpy as np, engine
+          md = os.path.join("..", "models")
+          t = engine.OfflineTranslator(os.path.join(md, "nllb"))
+          print("EN->VI:", t.translate("Hello, how are you? I would like to book two rooms for tomorrow.", "en", "vi"))
+          print("ZH->VI:", t.translate("你好，我想预订明天的两个房间。", "zh", "vi"))
+          print("VI->EN:", t.translate("Xin chào, hôm nay trời rất đẹp.", "vi", "en"))
+          r = engine.Recognizer(os.path.join(md, "whisper"))
+          print("detect:", sorted(r.detect(np.zeros(16000, np.float32)).items(), key=lambda x: -x[1])[:3])
+          z = engine.ChineseASR(os.path.join(md, "sensevoice"))
+          import glob, wave
+          for f in sorted(glob.glob("../testwav/*.wav"))[:4]:
+              w = wave.open(f); a = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768
+              print(os.path.basename(f), z.transcribe(a))
+          print("ZH(yue)->VI:", t.translate("呢幾個字都表達唔到我想講嘅意思。", "yue", "vi"))
+          print("VI->ZH-Hant:", t.translate("Xin chào, rất vui được gặp bạn.", "vi", "zh-Hant"))
+          PY
+
+      - name: Build exe
+        run: |
+          cd pc
+          pyinstaller --noconfirm --windowed --name DichHoiThoai --icon icon.ico \
+            --collect-all faster_whisper --collect-all ctranslate2 --collect-binaries onnxruntime \
+            --collect-all _sounddevice_data --collect-all sherpa_onnx --add-data "s2t.txt:." --hidden-import sentencepiece --hidden-import pyttsx3.drivers.sapi5 \
+            --exclude-module torch --exclude-module transformers --exclude-module tensorflow \
+            app.py
+          cp icon.ico dist/DichHoiThoai/
+          cp -r ../models dist/DichHoiThoai/models
+          cat > dist/DichHoiThoai/HUONG_DAN.txt <<'TXT'
+          DỊCH HỘI THOẠI AI - BẢN PC
+          1. Giải nén toàn bộ thư mục, chạy DichHoiThoai.exe (không cần cài đặt, chạy được trên máy không có mạng).
+          2. Bấm BẮT ĐẦU NGHE (F5). Mỗi người nói xong 1 câu, dừng lại khoảng 0,8 giây thì app dịch trọn câu đó.
+          3. Tự nhận theo ngôn ngữ: ai nói tiếng Việt là Người B, nói tiếng nước ngoài là Người A.
+             Chọn tay: bấm Người A / Người B (phím F1 / F2) trước khi nói.
+          4. Có mạng: dịch online chính xác hơn. Không mạng: tự dịch offline bằng mô hình trong thư mục models.
+          5. Bấm Tóm tắt để tổng hợp nội dung hai người; Xuất Word / TXT để lưu biên bản. Lịch sử tự lưu trong thư mục LichSu.
+          TXT
+          cd dist
+          7z a -tzip -mx=3 "../../DichHoiThoai_PC_v${APP_VER}.zip" DichHoiThoai > /dev/null
+          ls -la ../..
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pc
+          path: DichHoiThoai_PC_v*.zip
+          compression-level: 0
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME#v}"; else V="1.0.${GITHUB_RUN_NUMBER}"; fi
+          echo "APP_VER=$V" >> $GITHUB_ENV
+
+      - name: Download sherpa-onnx libs + models
+        run: |
+          cd android/app/src
+          curl -sSL -o so.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_VER}/sherpa-onnx-${SHERPA_VER}-android.tar.bz2
+          tar xjf so.tar.bz2
+          mkdir -p main/jniLibs
+          for a in arm64-v8a armeabi-v7a; do mkdir -p main/jniLibs/$a; cp jniLibs/$a/libsherpa-onnx-jni.so jniLibs/$a/libonnxruntime.so main/jniLibs/$a/; done
+          rm -rf jniLibs so.tar.bz2
+          mkdir -p main/assets
+          curl -sSL -o main/assets/silero_vad.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
+          get() { # $1 = base|small  $2 = flavor
+            curl -sSL -o w.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-$1.tar.bz2
+            tar xjf w.tar.bz2
+            mkdir -p $2/assets/whisper
+            mv sherpa-onnx-whisper-$1/$1-encoder.int8.onnx $2/assets/whisper/encoder.onnx
+            mv sherpa-onnx-whisper-$1/$1-decoder.int8.onnx $2/assets/whisper/decoder.onnx
+            mv sherpa-onnx-whisper-$1/$1-tokens.txt $2/assets/whisper/tokens.txt
+            rm -rf sherpa-onnx-whisper-$1 w.tar.bz2
+          }
+          curl -sSL -o sv.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2
+          tar xjf sv.tar.bz2
+          mkdir -p main/assets/sensevoice
+          mv sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx main/assets/sensevoice/model.onnx
+          mv sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/tokens.txt main/assets/sensevoice/tokens.txt
+          rm -rf sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17 sv.tar.bz2
+          get base nhanh
+          get small chinhxac
+          ls -laR main/jniLibs nhanh chinhxac main/assets
+
+      - name: Build APK
+        run: |
+          cd android
+          gradle --no-daemon assembleNhanhRelease assembleChinhxacRelease -PappVersion=${APP_VER} -PappCode=${GITHUB_RUN_NUMBER}
+          mkdir -p ../out
+          cp app/build/outputs/apk/nhanh/release/*.apk ../out/DichHoiThoai_Android_Nhanh_v${APP_VER}.apk
+          cp app/build/outputs/apk/chinhxac/release/*.apk ../out/DichHoiThoai_Android_ChinhXac_v${APP_VER}.apk
+          ls -la ../out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: out/*.apk
+          compression-level: 0
+
+  release:
+    name: Release
+    needs: [pc, android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -la dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          body: |
+            **Dịch Hội Thoại AI** – dịch hội thoại 2 người sang tiếng Việt, offline + online.
+            - `DichHoiThoai_PC_v*.zip`: bản Windows, giải nén chạy `DichHoiThoai.exe` (đã kèm mô hình AI, chạy offline được).
+            - `DichHoiThoai_Android_Nhanh_*.apk`: điện thoại cấu hình vừa (nhận dạng nhanh).
+            - `DichHoiThoai_Android_ChinhXac_*.apk`: điện thoại mạnh (nhận dạng chính xác hơn, nhất là tiếng Việt).
