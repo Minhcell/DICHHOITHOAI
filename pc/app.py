@@ -1207,6 +1207,7 @@ def main():
         selftest()
         return
     app = QApplication(sys.argv)
+    import minhcell_unlock; minhcell_unlock.require("DichHoiThoai")  # khóa mã kích hoạt
     app.setApplicationName(APP_NAME)
     ico = os.path.join(engine.base_dir(), "icon.ico")
     if os.path.isfile(ico):
