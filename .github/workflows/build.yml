@@ -221,6 +221,11 @@ jobs:
           zip -qr ../../out/GiongDocTiengViet.zip model.onnx tokens.txt espeak-ng-data
           cd ../.. && rm -rf vv && ls -la out
 
+      - name: Chèn khóa kích hoạt
+        env:
+          PUB: ${{ secrets.UNLOCK_PUBKEY }}
+          PUB_DEFAULT: ""
+        run: bash "$GITHUB_WORKSPACE/tools/unlock/inject.sh"
       - name: Build APK
         run: |
           cd android
